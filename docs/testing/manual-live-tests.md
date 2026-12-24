@@ -3,7 +3,8 @@
 These are hands-on tests to run in a **separate Claude Code session** with real subagents,
 to see concord behave (and fail) under genuine agent traffic. The automated harness
 (`go test -tags stress ./test/`) covers the store-level races; this file covers what only
-real agents exercise.
+real agents exercise. Findings A, B, D and H in `stress-findings.md` are fixed, so the tests
+that found them now check that they stay fixed.
 
 ## 0. Setup (once)
 
@@ -37,9 +38,9 @@ don't mind editing. Open that repo in a new Claude Code session for the tests be
 3. Ask the agent to **Edit** `foo.go`.
 
 **Expect:** the edit is blocked (exit 2) with "changed since you last read it; re-read and
-retry"; the agent re-reads and proceeds. **Watch for:** if you changed the file via a path
-with different casing than the agent used, the block message may say "no recorded read"
-instead — that is finding **D**.
+retry"; the agent re-reads and proceeds. On Windows and macOS, repeat with the agent reading
+and editing under different casing. The message must stay the same: "no recorded read" would
+mean one file has two keys again (finding **D**, fixed).
 
 ## 2. Concurrent subagents on the same file (the core scenario)
 
@@ -57,20 +58,23 @@ not close it. Note how often (if ever) you see a silent overwrite.
 2. Before spawning B, have the orchestrator call `QueryIntent` (curl above) with the paths it
    is about to give B.
 
-**Expect (per the design):** the query reports A as overlapping. **Watch for finding B:** if
-the orchestrator queries with **absolute** paths while A's predicted footprint is the
-**relative** path from its prompt, `pathOverlap` is `false` and dedup misses. Try the query
-with both relative and absolute paths and compare — this is the clearest way to see the
-path-scale mismatch live.
+**Expect:** the query reports A with `pathOverlap: true`, and A's `intentText` is its delegation
+prompt. Repeat with an **absolute** path in A's prompt: the hook client makes it repo-relative,
+so the overlap is still reported (finding **B**, fixed). The query itself must use
+repo-relative paths, in lower case on Windows and macOS; the daemon does not convert them, so
+an absolute query path misses (see `docs/hooks/orchestrator-query.md`).
+
+**Wiring note:** this requires the `PreToolUse` `Agent` hook, which keeps the prompt for
+`SubagentStart` (ADR-0005). Without it no predicted footprint is registered.
 
 ## 4. Predicted-vs-actual divergence
 
 Give a subagent a prompt scoped to `src/auth/**`, then have it actually edit
 `src/db/schema.go`. Query the registry.
 
-**Expect:** `divergentPaths` lists `src/db/schema.go`. **Watch for:** because of finding B,
-if predicted is relative and actual is absolute, *everything* shows as divergent — so
-divergence is noisy until path scales are unified.
+**Expect:** `divergentPaths` lists `src/db/schema.go`, and does not list a file the subagent
+edited directly in `src/auth/`. Overlap means the same file or the same directory, so a file
+deeper down, such as `src/auth/oauth/token.go`, does count as divergent.
 
 ## 5. Shell reconcile (Bash hole)
 
@@ -104,8 +108,10 @@ agent was stale before the command, so its edit of `foo.go` must still be **bloc
 
 Stop the daemon (Ctrl+C). Ask the agent to edit a file.
 
-**Expect:** the edit proceeds (exit 0) and the session shows a warning "version check unavailable,
-edit UNPROTECTED" — concord never bricks editing. Restart the daemon and confirm protection resumes.
+**Expect:** the edit proceeds (exit 0) and the session shows the warning "concord: version check
+unavailable, edit UNPROTECTED: ..." — concord never bricks editing. Restart the daemon and
+confirm protection resumes. A daemon that accepts the connection but never answers must give
+the same result after about two seconds.
 
 ## 7. Long-step TTL (finding G)
 
@@ -115,20 +121,19 @@ register intent, then sit idle > 15s (or run one long tool call), then query.
 **Expect:** the record is gone — an active-but-slow agent stops deduplicating. Decide whether
 to raise the default or refresh the record on every tool call.
 
-## 8. Footprint under load (finding A)
+## 8. Footprint under load (finding A, fixed)
 
 Have one subagent touch many files quickly (e.g. "add a trailing newline to every file under
 `pkg/`"). Query its footprint.
 
-**Expect (bug):** far fewer paths than files touched — concurrent `AppendActual` loses writes.
-This is the most impactful bug to fix; the automated harness reproduces it deterministically
-(`go test -tags stress ./test/ -run TestStress/A`).
+**Expect:** every file touched is in the footprint. Appends are atomic, so none are lost. The
+automated harness checks the same thing (`go test -tags stress ./test/ -v -run TestStress/A`).
 
 ---
 
 ## How to test "accurately" against live agents — method
 
-1. **One scratch repo, real subagents.** Use the Task tool to spawn 2–4 subagents with
+1. **One scratch repo, real subagents.** Use the Agent tool to spawn 2–4 subagents with
    overlapping file scopes; that is the only way to exercise concurrency, TOCTOU, and dedup.
 2. **Three observers, always on:** daemon log (decisions), `redis-cli monitor` (every store
    op), `QueryIntent` via curl (registry state). A finding you can't see in one of these
@@ -138,3 +143,7 @@ This is the most impactful bug to fix; the automated harness reproduces it deter
 4. **Repeat racy tests** (2 and the TOCTOU note) 10+ times — races are probabilistic.
 5. **Record outcomes against `stress-findings.md`** so a fix can be checked against the same
    scenario.
+
+## Results
+
+Not recorded yet. The live run is tracked in issue #38.
