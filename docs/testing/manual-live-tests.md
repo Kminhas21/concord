@@ -97,6 +97,9 @@ your uncommitted change is protected. Before ADR-0008 the whole-tree sweep recon
 and the edit was wrongly allowed. Confirm the agent's edit of the file *its own* command wrote
 is still allowed.
 
+Repeat with a command that **rewrites `foo.go` itself** (`gofmt -w foo.go`) after your edit. The
+agent was stale before the command, so its edit of `foo.go` must still be **blocked**.
+
 ## 6. Fail-open (availability)
 
 Stop the daemon (Ctrl+C). Ask the agent to edit a file.

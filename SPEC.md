@@ -29,7 +29,7 @@ The read path for Layer 2 runs through the **orchestrator**, which queries the r
 
 > **No edit-tool call proceeds when the target file's current content hash differs from the hash the acting holder recorded at its last read of it.** Out-of-band writes — shell commands and the human's editor — are reconciled best-effort so a subsequent edit-tool call sees the true current hash; a write that no concord hook ever observes is outside the guarantee.
 
-(The reconciliation mechanism changed during implementation — see the T02 spike, `docs/spikes/filechanged.md`: `CheckEdit` compares against the live on-disk hash, and a synchronous `PostToolUse` `Bash|PowerShell` git-status sweep advances the writing actor's own read-hash. The `FileChanged` hook was rejected as async and unreliable. The sweep attributes the command's writes by **content delta** — a `PreToolUse` `Bash|PowerShell` snapshot of the dirty tree, diffed after — so it reconciles only the files the command itself changed, never a file a human's editor dirtied out of band (ADR-0008).)
+(The reconciliation mechanism changed during implementation — see the T02 spike, `docs/spikes/filechanged.md`: `CheckEdit` compares against the live on-disk hash, and a synchronous `PostToolUse` `Bash|PowerShell` git-status sweep advances the writing actor's own read-hash. The `FileChanged` hook was rejected as async and unreliable. The sweep attributes the command's writes by **content delta** — a `PreToolUse` `Bash|PowerShell` snapshot of the dirty tree, diffed after — so it reconciles only the files the command itself changed, never a file a human's editor dirtied out of band, and only when the actor was current on the file just before the command (ADR-0008).)
 
 ### What concord permits to break, and why each is acceptable
 
@@ -91,7 +91,7 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 
 - `RecordRead(actor_id, path, hash)` — a holder records its read-hash for a path.
 - `CheckEdit(actor_id, path, current_hash) -> {allow | block, message}` — the version check; block when `current_hash` ≠ the holder's recorded read-hash.
-- `ReconcileFileChange(actor_id, path, new_hash)` — driven by the `PostToolUse` git-status sweep, but only for paths the command actually wrote (attributed by content delta against a `PreToolUse` snapshot, ADR-0008); advances the writing actor's own read-hash after its out-of-band shell write. (`CheckEdit` already sees other writers' out-of-band changes because it compares against the live on-disk hash.)
+- `ReconcileFileChange(actor_id, path, new_hash, prior_hashes, allow_unread)` — driven by the `PostToolUse` git-status sweep, but only for paths the command actually wrote (attributed by content delta against a `PreToolUse` snapshot, ADR-0008); advances the writing actor's own read-hash after its out-of-band shell write, but only if that read-hash is one of `prior_hashes`, i.e. the actor was current just before the command. (`CheckEdit` already sees other writers' out-of-band changes because it compares against the live on-disk hash.)
 - `RegisterPredicted(actor_id, intent_text, predicted_paths)` — write the predicted footprint once at subagent start.
 - `AppendActual(actor_id, path)` — append to the actual footprint; refreshes the record TTL.
 - `QueryIntent(intent_text, paths) -> {overlaps: [{actor_id, intent_text, paths}], ...}` — literal path-token intersection plus the candidate intent strings for the caller to judge; never denies.
@@ -101,7 +101,7 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 **Hooks.**
 - `PreToolUse` on the edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) → `CheckEdit`; block with exit 2 on mismatch.
 - `PostToolUse` (or read-capturing surface) → `RecordRead` on reads and `AppendActual` on writes. Edit-tool writes are recorded by default; read recording is an opt-in per-actor mode for exploration agents only (the peak-load measurement shows even all-tool recording costs ~0.5% of wall time, so the default is a cleanliness choice, not a cost one).
-- `PreToolUse` on `Bash`/`PowerShell` → snapshot the hashes of the currently-dirty files (per actor), so the post sweep can attribute the command's own writes by content delta (ADR-0008).
+- `PreToolUse` on `Bash`/`PowerShell` → snapshot the hashes of the currently-dirty files and the HEAD commit (per actor), so the post sweep can attribute the command's own writes by content delta (ADR-0008).
 - `PostToolUse` on `Bash`/`PowerShell` → run `git status --porcelain`, then `ReconcileFileChange` only for files whose hash appeared or changed since the pre snapshot, to close the Bash hole best-effort. A file a human's editor dirtied and the command left untouched is excluded, so reconciliation never advances the actor onto a change it did not make (User Story 3). With no snapshot it reconciles nothing (correctness before avoiding a false self-block). This is synchronous (it completes before the next tool call), unlike the rejected `FileChanged` hook (see the T02 spike, `docs/spikes/filechanged.md`). In a non-git directory it finds nothing, and those shell writes stay outside the guarantee.
 - The intent read path is NOT a hook: `SubagentStart` cannot inject context (ADR-0005), so the orchestrator calls `QueryIntent` itself before delegating.
 
