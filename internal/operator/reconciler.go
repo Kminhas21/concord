@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -35,6 +36,10 @@ import (
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
+// SecretRefResync bounds how long a created or changed secretRef Secret goes
+// unnoticed: the operator does not own or cache it, so no watch reports it.
+const SecretRefResync = time.Minute
+
 // Reconciler turns each TeamCoordinator into its coordination unit.
 type Reconciler struct {
 	client.Client
@@ -52,7 +57,8 @@ func CacheOptions() cache.Options {
 	}}
 }
 
-// SetupWithManager registers the controller; no timed requeue, only watches.
+// SetupWithManager registers the controller. Everything the unit owns is watched;
+// only a secretRef needs a timed requeue (see SecretRefResync).
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.TeamCoordinator{}).
@@ -80,16 +86,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		b = &block{"ReconcileError", err.Error()}
 	}
-	if serr := r.updateStatus(ctx, &tc, b); serr != nil && err == nil && b == nil {
-		return ctrl.Result{}, serr
-	}
-	if b != nil {
+	// Warn once per state, not on every retry: status still holds the last one.
+	last := apimeta.FindStatusCondition(tc.Status.Conditions, "Ready")
+	if b != nil && (last == nil || last.Reason != b.Reason || last.Message != b.Message) {
 		r.Recorder.Eventf(&tc, nil, corev1.EventTypeWarning, b.Reason, "Reconcile", "%s", b.Message)
-		if err == nil {
-			err = errors.New(b.Message) // backoff retry: the Secret may appear later
-		}
 	}
-	return ctrl.Result{}, err
+	serr := r.updateStatus(ctx, &tc, b)
+	switch {
+	case err != nil:
+		return ctrl.Result{}, err
+	case serr != nil:
+		return ctrl.Result{}, serr
+	case tc.Spec.Auth.SecretRef != nil:
+		return ctrl.Result{RequeueAfter: SecretRefResync}, nil
+	case b != nil:
+		return ctrl.Result{}, errors.New(b.Message) // backoff retry: the user may remove the Secret in the way
+	}
+	return ctrl.Result{}, nil
 }
 
 // converge applies the children. A non-nil block means the concord Deployment
