@@ -11,19 +11,23 @@ import (
 	"github.com/Kminhas21/concord/internal/event"
 )
 
-// subBuffer is the per-subscriber channel depth. A browser that falls this far
-// behind drops events rather than back-pressuring the hub (the feed is a live
-// view, not a durable log — durability lives in JetStream).
-const subBuffer = 256
+// entry is an event with its place in the durable stream (see stream.Consume).
+type entry struct {
+	epoch int64
+	seq   uint64
+	event event.Event
+}
 
-// Hub keeps the most recent N events and broadcasts new ones to subscribers.
-// It is safe for concurrent use: the NATS consumer calls Add while browsers
-// subscribe and unsubscribe.
+// Hub keeps the most recent N events and wakes subscribers when one is added.
+// Subscribers read from the ring, so a browser that falls behind by more than N
+// events skips the oldest rather than back-pressuring the hub (the feed is a
+// live view, not a durable log — durability lives in JetStream). It is safe for
+// concurrent use: the NATS consumer calls Add while browsers come and go.
 type Hub struct {
 	mu   sync.Mutex
 	n    int
-	ring []event.Event
-	subs map[chan event.Event]struct{}
+	ring []entry
+	subs map[chan struct{}]struct{}
 }
 
 // NewHub returns a Hub retaining the most recent n events for replay on connect.
@@ -31,51 +35,62 @@ func NewHub(n int) *Hub {
 	if n < 1 {
 		n = 1
 	}
-	return &Hub{n: n, subs: make(map[chan event.Event]struct{})}
+	return &Hub{n: n, subs: make(map[chan struct{}]struct{})}
 }
 
-// Add records e in the ring (evicting the oldest past capacity) and broadcasts
-// it to every subscriber. A subscriber whose buffer is full drops the event —
-// Add never blocks on a slow browser.
-func (h *Hub) Add(e event.Event) {
+// Add records e in the ring (evicting the oldest past capacity) and wakes every
+// subscriber. It never blocks on a slow browser. epoch and seq identify e as
+// described at stream.Consume.
+func (h *Hub) Add(epoch int64, seq uint64, e event.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.ring) == h.n {
 		h.ring = h.ring[1:]
 	}
-	h.ring = append(h.ring, e)
-	for ch := range h.subs {
+	h.ring = append(h.ring, entry{epoch, seq, e})
+	for wake := range h.subs {
 		select {
-		case ch <- e:
-		default: // slow subscriber: drop rather than block the hub
+		case wake <- struct{}{}:
+		default: // a wake-up is already pending
 		}
 	}
 }
 
-// Subscribe atomically snapshots the current recent events and registers a new
-// subscriber channel, so no event is missed or duplicated across the handoff.
-// The returned cancel removes and closes the channel; call it exactly once.
-func (h *Hub) Subscribe() (recent []event.Event, ch <-chan event.Event, cancel func()) {
+// subscribe returns a channel that signals new events. The caller must call
+// cancel when done.
+func (h *Hub) subscribe() (wake <-chan struct{}, cancel func()) {
+	c := make(chan struct{}, 1)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	recent = append([]event.Event(nil), h.ring...)
-	c := make(chan event.Event, subBuffer)
 	h.subs[c] = struct{}{}
-	var once sync.Once
-	cancel = func() {
-		once.Do(func() {
-			h.mu.Lock()
-			delete(h.subs, c)
-			close(c)
-			h.mu.Unlock()
-		})
+	return c, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.subs, c)
 	}
-	return recent, c, cancel
+}
+
+// after returns the retained entries that follow (epoch, seq), oldest first. An
+// entry of another epoch always counts as following.
+func (h *Hub) after(epoch int64, seq uint64) []entry {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []entry
+	for _, en := range h.ring {
+		if en.epoch != epoch || en.seq > seq {
+			out = append(out, en)
+		}
+	}
+	return out
 }
 
 // Recent returns a snapshot of the retained events, oldest first.
 func (h *Hub) Recent() []event.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return append([]event.Event(nil), h.ring...)
+	out := make([]event.Event, len(h.ring))
+	for i, en := range h.ring {
+		out[i] = en.event
+	}
+	return out
 }

@@ -22,9 +22,11 @@ type Consumer struct {
 // Consume connects to NATS, ensures the stream exists, and starts delivering
 // every event on the stream to handle — replaying the stored history first
 // (DeliverAll), so a freshly (re)started consumer repopulates from the durable
-// stream, then streaming live. handle is called from the consumer's goroutine
+// stream, then streaming live. epoch (the stream's creation time) and seq (the
+// event's place in the stream) identify an event across consumer restarts; seq
+// starts again only when the stream is recreated, which changes epoch. handle is called from the consumer's goroutine
 // and must not block for long. Call Close to stop.
-func Consume(ctx context.Context, url string, handle func(event.Event)) (*Consumer, error) {
+func Consume(ctx context.Context, url string, handle func(epoch int64, seq uint64, e event.Event)) (*Consumer, error) {
 	nc, js, err := connect(ctx, url)
 	if err != nil {
 		return nil, err
@@ -46,10 +48,15 @@ func Consume(ctx context.Context, url string, handle func(event.Event)) (*Consum
 		nc.Close()
 		return nil, fmt.Errorf("create consumer: %w", err)
 	}
+	epoch := s.CachedInfo().Created.UnixNano()
 	cc, err := cons.Consume(func(msg jetstream.Msg) {
+		meta, err := msg.Metadata()
+		if err != nil {
+			return
+		}
 		var e event.Event
 		if err := json.Unmarshal(msg.Data(), &e); err == nil {
-			handle(e)
+			handle(epoch, meta.Sequence.Stream, e)
 		}
 	})
 	if err != nil {
