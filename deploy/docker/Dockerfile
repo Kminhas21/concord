@@ -18,7 +18,8 @@
 FROM --platform=$BUILDPLATFORM golang:1.26.12 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# Second try: the module proxy sometimes drops a stream mid-download.
+RUN go mod download || (sleep 10 && go mod download)
 COPY . .
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/concord ./cmd/concord

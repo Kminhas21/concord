@@ -23,6 +23,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download modules
+        run: bash scripts/retry.sh go mod download
+
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2" # track the v2 line

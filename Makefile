@@ -14,11 +14,12 @@ OPERATOR_CHART ?= deploy/helm/concord-operator
 # pulled); GoReleaser publishes the real multi-arch image to GHCR on a tag.
 IMAGE ?= ghcr.io/kminhas21/concord:dev
 
-# One-time install of the protobuf/Connect codegen tools.
+# One-time install of the protobuf/Connect codegen tools (CI uses it too). The
+# versions are pinned to the ones that reproduce the committed gen/.
 setup:
-	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-	go install connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
-	go install github.com/bufbuild/buf/cmd/buf@latest
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+	go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.20.0
+	go install github.com/bufbuild/buf/cmd/buf@v1.72.0
 
 # Pinned tool versions. ENVTEST_K8S_VERSION matches kind v0.33's default node
 # image (Kubernetes 1.37), which `make chart-test` boots.
@@ -61,7 +62,7 @@ image:
 # (make chart-test) comes in ticket 05.
 #
 # helm-unittest is a one-time plugin install:
-#   helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false
+#   helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
 # (--verify=false is needed on Helm 4; drop it on Helm 3.)
 chart-lint:
 	helm lint $(CHART)

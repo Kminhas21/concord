@@ -52,6 +52,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Download modules
+        run: bash scripts/retry.sh go mod download
+
       # go.mod declares the Go version; the Dockerfile cannot read it, so check it.
       - name: Dockerfile Go version matches go.mod
         if: runner.os == 'Linux'
@@ -60,10 +63,7 @@ jobs:
       # Codegen currency + gofmt are OS-independent — run once, on Linux.
       - name: Install codegen tools
         if: runner.os == 'Linux'
-        run: |
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
-          go install github.com/bufbuild/buf/cmd/buf@latest
+        run: bash scripts/retry.sh make setup # versions pinned in the Makefile
 
       - name: Verify generated code is current
         if: runner.os == 'Linux'
@@ -93,7 +93,7 @@ jobs:
       - name: Install envtest assets
         if: runner.os == 'Linux'
         run: |
-          assets="$(make -s envtest-assets)"
+          assets="$(bash scripts/retry.sh make -s envtest-assets)"
           if [ -z "$assets" ]; then echo "envtest assets install failed: empty path" >&2; exit 1; fi
           echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
@@ -126,6 +126,9 @@ jobs:
           go-version-file: go.mod
           cache: false # the golangci-lint action manages its own cache
 
+      - name: Download modules
+        run: bash scripts/retry.sh go mod download
+
       - uses: golangci/golangci-lint-action@v6
         with:
           version: v1.64.8 # pin for reproducible CI; bump deliberately
@@ -153,9 +156,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Download modules
+        run: bash scripts/retry.sh go mod download
+
       - name: Install envtest assets
         run: |
-          assets="$(make -s envtest-assets)"
+          assets="$(bash scripts/retry.sh make -s envtest-assets)"
           if [ -z "$assets" ]; then echo "envtest assets install failed: empty path" >&2; exit 1; fi
           echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
@@ -224,7 +230,7 @@ jobs:
 
       - name: Install helm-unittest plugin
         # Helm 4 requires --verify=false (the plugin source isn't signed).
-        run: helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false
+        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
 
       - name: helm lint
         run: helm lint deploy/helm/concord
