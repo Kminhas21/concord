@@ -5,6 +5,7 @@ on:
   push:
     branches: [main] # every push to main
   pull_request: # every PR, against any base branch
+  workflow_call: {} # release.yml runs all of this before it publishes
   workflow_dispatch: {} # a manual "Run workflow" button in the Actions tab
 
 # CONCURRENCY: if you push twice quickly to the same branch/PR, cancel the older
@@ -61,6 +62,10 @@ jobs:
         run: grep -q "golang:$(go list -m -f '{{.GoVersion}}') " deploy/docker/Dockerfile
 
       # Codegen currency + gofmt are OS-independent — run once, on Linux.
+      - name: CI script self-checks
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-scripts-test.sh
+
       - name: Install codegen tools
         if: runner.os == 'Linux'
         run: bash scripts/retry.sh make setup # versions pinned in the Makefile

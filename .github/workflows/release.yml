@@ -5,12 +5,31 @@ on:
   push:
     tags: ["v*"]
 
+# PERMISSIONS: read-only by default; each publish job raises only what it needs.
+permissions:
+  contents: read
+
 jobs:
+  # tag — the tag must be v<appVersion> of both charts, whose default image tags
+  # point at what this release publishes.
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches both charts' appVersion
+        run: bash scripts/check-release-tag.sh "$GITHUB_REF_NAME" deploy/helm/*/Chart.yaml
+
+  # test — all of ci.yml on the tagged commit. Nothing publishes unless it passes.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   # goreleaser — cross-compiled binaries + a GitHub Release. GoReleaser owns the
   # binaries; it does NOT build the container image (see the `image` job below and
   # DECISIONS: GoReleaser's docker pipe needs a copy-only Dockerfile, which would
   # fork our one canonical source-build Dockerfile).
   goreleaser:
+    needs: [tag, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub Release and upload archives
@@ -40,6 +59,7 @@ jobs:
   # login. This keeps the published image bit-identical in definition to the
   # image `make image`/compose/kind build — no second, copy-only Dockerfile.
   image:
+    needs: [tag, test]
     runs-on: ubuntu-latest
     permissions:
       contents: read # just to check out the source
