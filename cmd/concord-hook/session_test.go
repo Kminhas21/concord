@@ -292,6 +292,25 @@ func TestShellWritesAdvanceOnlyACurrentActor(t *testing.T) {
 			s.shell(func() { s.git("merge", "-q", "--ff-only", "theirs") })
 			s.wantEdit("foo.go", false)
 		},
+		"the command moves a file a human changed": func(s *session) {
+			s.write("foo.go", "human\n")
+			s.shell(func() { s.git("mv", "foo.go", "moved.go") })
+			s.wantEdit("moved.go", false)
+		},
+		"the command copies a file a human changed": func(s *session) {
+			s.write("bar.go", "v1\n")
+			s.commit()
+			s.write("foo.go", "human\n")
+			s.shell(func() { s.write("copy.go", "human\n"); s.write("bar.go", "human\n"); s.write("new.go", "new\n") })
+			s.wantEdit("copy.go", false)
+			s.wantEdit("bar.go", false) // a clean file the copy replaced
+			s.wantEdit("new.go", true)
+		},
+		"an empty file next to a human's empty file": func(s *session) {
+			s.write("human.go", "")
+			s.shell(func() { s.write("new.go", "") })
+			s.wantEdit("new.go", true)
+		},
 		"the command moves to another repository": func(s *session) {
 			s.beforeShell("toolu_1")
 			other := newSession(s.t, s.url)
