@@ -92,7 +92,7 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 - `RecordRead(actor_id, path, hash)` — a holder records its read-hash for a path.
 - `CheckEdit(actor_id, path, current_hash) -> {allow | block, message}` — the version check; block when `current_hash` ≠ the holder's recorded read-hash.
 - `ReconcileFileChange(actor_id, path, new_hash)` — driven by the `PostToolUse` git-status sweep, but only for paths the command actually wrote (attributed by content delta against a `PreToolUse` snapshot, ADR-0008); advances the writing actor's own read-hash after its out-of-band shell write. (`CheckEdit` already sees other writers' out-of-band changes because it compares against the live on-disk hash.)
-- `RegisterPredicted(actor_id, intent_text, predicted_paths)` — write the predicted footprint once at subagent start.
+- `RegisterPredicted(actor_id, intent_text, predicted_paths)` — write the predicted footprint once at subagent start. Registering again replaces the whole record, actual footprint included.
 - `AppendActual(actor_id, path)` — append to the actual footprint; refreshes the record TTL.
 - `QueryIntent(intent_text, paths) -> {overlaps: [{actor_id, intent_text, paths}], ...}` — literal path-token intersection plus the candidate intent strings for the caller to judge; never denies.
 
