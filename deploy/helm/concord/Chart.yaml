@@ -6,10 +6,10 @@ description: >-
   per team namespace.
 type: application
 # version is the chart's own version; appVersion is the concord version it
-# deploys (the default image tag). Bump appVersion in lockstep with a published
-# image tag.
+# deploys (the default image tag). Bump appVersion in lockstep with release tags
+# and the operator chart; 0.2.0 is the first release that ships an image.
 version: 0.1.0
-appVersion: "0.1.0"
+appVersion: "0.2.0"
 keywords:
   - concord
   - coordination

@@ -22,7 +22,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/kminhas21/concord:0.1.0
+          value: ghcr.io/kminhas21/concord:0.2.0
 
   - it: an explicit image tag overrides the default
     set:

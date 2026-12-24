@@ -3,9 +3,10 @@
 
 image:
   repository: ghcr.io/kminhas21/concord
-  # tag defaults to .Chart.AppVersion when empty. NOTE: no image is published to
-  # GHCR until a v* release tag, so a plain `helm install` would ImagePullBackOff
-  # until then; the kind e2e loads a local image (`kind load` + --set image.tag=dev).
+  # tag defaults to .Chart.AppVersion when empty. NOTE: v0.2.0 is the first release
+  # that ships an image (v0.1.0 has none), so until it is tagged a plain
+  # `helm install` would ImagePullBackOff; load a local image instead (`kind load`
+  # + --set image.tag=dev), as the kind e2e does.
   tag: ""
   # IfNotPresent lets a locally-loaded image (kind load) be used without pulling.
   pullPolicy: IfNotPresent
