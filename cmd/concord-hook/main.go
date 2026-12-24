@@ -234,38 +234,57 @@ func snapshotPath(actor string) string {
 	return filepath.Join(os.TempDir(), hook.SnapshotName(actor))
 }
 
-// dirtyHashes hashes every file git reports dirty in the working tree, keyed by
-// the canonical daemon path. ok is false only when git status itself failed; a
-// clean tree is a valid empty map (distinct from failure, which must not be
-// mistaken for "nothing was dirty before").
-func dirtyHashes(ctx context.Context, root string) (map[string]string, bool) {
-	// core.quotepath=false keeps non-ASCII paths unescaped; ParseGitStatusPorcelain
-	// still decodes any path git quotes for other reasons (e.g. a space).
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "-c", "core.quotepath=false", "status", "--porcelain").Output()
-	if err != nil {
-		return nil, false
-	}
-	m := make(map[string]string)
-	for _, rel := range hook.ParseGitStatusPorcelain(string(out)) {
-		h, exists, err := hashing.HashFile(filepath.Join(root, rel))
-		if err != nil || !exists {
-			continue
-		}
-		m[canonical(rel)] = h
-	}
-	return m, true
+// runGit runs git in root and returns its output.
+func runGit(ctx context.Context, root, stdin string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.Output()
+	return string(out), err
 }
 
-// snapshotDirtyState records the working tree's dirty-file hashes just before a
-// shell command runs. On git failure it writes nothing, so the post-command
-// sweep, finding no snapshot, reconciles nothing — correctness before the
-// convenience of avoiding a false self-block.
+// snapshot is the working tree just before a shell command: the commit it was
+// based on and the hashes of its dirty files, keyed by root-relative path.
+type snapshot struct {
+	Root  string            `json:"root"`
+	Head  string            `json:"head"`
+	Dirty map[string]string `json:"dirty"`
+}
+
+// takeSnapshot scans the working tree. ok is false when git status failed,
+// which must not be mistaken for a clean tree.
+func takeSnapshot(ctx context.Context, root string) (s snapshot, ok bool) {
+	out, err := runGit(ctx, root, "", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "-z")
+	if err != nil {
+		return s, false
+	}
+	head, paths := hook.ParseGitStatus(out)
+	return snapshot{Root: root, Head: head, Dirty: hashFiles(root, paths)}, true
+}
+
+// hashFiles maps each path to its on-disk hash: "" when the file does not
+// exist, hook.UnknownHash when it cannot be read.
+func hashFiles(root string, paths []string) map[string]string {
+	m := make(map[string]string, len(paths))
+	for _, p := range paths {
+		h, _, err := hashing.HashFile(filepath.Join(root, p))
+		if err != nil {
+			h = hook.UnknownHash
+		}
+		m[p] = h
+	}
+	return m
+}
+
+// snapshotDirtyState records the working tree just before a shell command
+// runs. On git failure it writes nothing, so the post-command sweep, finding no
+// snapshot, reconciles nothing: correctness before the convenience of avoiding a
+// false self-block.
 func snapshotDirtyState(ctx context.Context, actor string) {
 	root := repoRoot()
 	if root == "" {
 		return // not a git repo: the reconcile sweep is a no-op anyway (accepted gap)
 	}
-	before, ok := dirtyHashes(ctx, root)
+	before, ok := takeSnapshot(ctx, root)
 	if !ok {
 		return
 	}
@@ -276,45 +295,98 @@ func snapshotDirtyState(ctx context.Context, actor string) {
 	_ = os.WriteFile(snapshotPath(actor), b, 0o600)
 }
 
-// readSnapshot loads an actor's before-command dirty-file hashes. ok is false
-// when no snapshot exists (the PreToolUse shell hook did not run, or git failed
-// then) or it is unreadable.
-func readSnapshot(path string) (map[string]string, bool) {
+// readSnapshot loads the before-command snapshot. ok is false when none exists
+// (the PreToolUse shell hook did not run, or git failed then) or it is
+// unreadable.
+func readSnapshot(path string) (s snapshot, ok bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return s, false
 	}
-	m := make(map[string]string)
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, false
-	}
-	return m, true
+	return s, json.Unmarshal(b, &s) == nil
 }
 
-// reconcileShellWrites advances the actor's own read-hash for exactly the files
-// its shell command wrote, attributed by diffing the before-command snapshot
-// against the tree now (hook.ReconcileTargets). A file a human's editor dirtied
-// out of band, and the command left untouched, has an unchanged hash and is not
-// reconciled, so the actor cannot silently clobber it (US3). Without a snapshot
-// it reconciles nothing. Silently does nothing outside a git working tree.
-func reconcileShellWrites(ctx context.Context, c concordv1connect.CoordinationServiceClient, actor string) {
-	root := repoRoot()
-	if root == "" {
-		return // not a git repo: nothing to reconcile (accepted gap)
+// shellRewrites returns the files the shell command between before and now
+// changed. Files are the command's own when their content changed in the working
+// tree or in a commit it made; content that arrived with a moved HEAD (a pull,
+// a checkout) is someone else's and is left out, so it must be read first.
+func shellRewrites(ctx context.Context, before snapshot) []hook.Rewrite {
+	now, ok := takeSnapshot(ctx, before.Root)
+	if !ok {
+		return nil
 	}
+	after := now.Dirty
+	var recheck []string
+	for p := range before.Dirty {
+		if _, dirty := after[p]; !dirty {
+			recheck = append(recheck, p) // reverted or committed by the command
+		}
+	}
+	var foreign []string
+	if now.Head != before.Head {
+		if before.Head == "" {
+			return nil // shortcut: a repository's first commit is not attributed; the actor re-reads
+		}
+		reflog, err := runGit(ctx, before.Root, "", "log", "-g", "-n", "100", "--format=%H %gs", "HEAD", "--")
+		if err != nil {
+			return nil
+		}
+		diff, err := runGit(ctx, before.Root, "", "diff", "--name-only", "--no-renames", "-z", before.Head, now.Head, "--")
+		if err != nil {
+			return nil
+		}
+		moved := strings.FieldsFunc(diff, func(r rune) bool { return r == 0 })
+		if hook.OnlyCommits(before.Head, reflog) {
+			recheck = append(recheck, moved...)
+		} else {
+			foreign = moved
+		}
+	}
+	for p, h := range hashFiles(before.Root, recheck) {
+		after[p] = h
+	}
+	for _, p := range foreign {
+		delete(after, p)
+	}
+
+	var clean []string
+	for p, h := range after {
+		_, wasDirty := before.Dirty[p]
+		switch {
+		case h == hook.UnknownHash || h == "" || strings.Contains(p, "\n"): // cat-file takes one object per line
+			delete(after, p)
+		case !wasDirty && before.Head != "":
+			clean = append(clean, p)
+		}
+	}
+	var committed map[string][]string
+	if len(clean) > 0 {
+		objects := before.Head + ":" + strings.Join(clean, "\n"+before.Head+":") + "\n"
+		batch, err := runGit(ctx, before.Root, objects, "cat-file", "--batch")
+		if err != nil {
+			return nil
+		}
+		committed = hook.CommittedHashes(clean, []byte(batch))
+	}
+	return hook.ReconcileTargets(before.Dirty, after, committed)
+}
+
+// reconcileShellWrites reports the files the actor's shell command wrote, so
+// the daemon can advance the actor's read-hash where it was current before the
+// command (ADR-0008). Without a snapshot it reconciles nothing. Silently does
+// nothing outside a git working tree.
+func reconcileShellWrites(ctx context.Context, c concordv1connect.CoordinationServiceClient, actor string) {
 	snap := snapshotPath(actor)
 	before, ok := readSnapshot(snap)
-	if !ok {
-		return // no before-state: cannot attribute the command's writes, so reconcile nothing
-	}
 	_ = os.Remove(snap) // one snapshot per command
-	after, ok := dirtyHashes(ctx, root)
-	if !ok {
+	// In another repository the same relative path names a different file.
+	if !ok || before.Root != repoRoot() {
 		return
 	}
-	for _, key := range hook.ReconcileTargets(before, after) {
+	for _, w := range shellRewrites(ctx, before) {
+		key := canonical(w.Path)
 		_, _ = c.ReconcileFileChange(ctx, connect.NewRequest(&concordv1.ReconcileFileChangeRequest{
-			ActorId: actor, Path: key, NewHash: after[key],
+			ActorId: actor, Path: key, NewHash: w.NewHash, PriorHashes: w.PriorHashes, AllowUnread: w.AllowUnread,
 		}))
 		appendActual(ctx, c, actor, key)
 	}

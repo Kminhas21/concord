@@ -4,11 +4,16 @@
 package hook
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/Kminhas21/concord/internal/hashing"
 )
 
 // ToolInput is the subset of a tool call concord reads.
@@ -143,98 +148,112 @@ func SnapshotName(actor string) string {
 	return "concord-shell-" + hex.EncodeToString(sum[:]) + ".json"
 }
 
-// ReconcileTargets attributes a shell command's writes by content delta. Given
-// the hashes of the dirty files just before the command (before) and just after
-// (after), it returns the paths the command actually wrote: those present in
-// after whose hash appeared or changed since before. A file already dirty and
-// left untouched by the command — a human's out-of-band edit, say — has an equal
-// before/after hash and is excluded, so reconciling never advances the actor's
-// read-hash onto a change it did not make (the US3 protection). The result is
-// sorted for determinism.
-func ReconcileTargets(before, after map[string]string) []string {
-	var out []string
+// UnknownHash stands for a file that existed but was not hashed. It equals no
+// real hash, so such a file is never reconciled.
+const UnknownHash = "?"
+
+// Rewrite is one file a shell command changed, as reported to the daemon.
+type Rewrite struct {
+	Path    string
+	NewHash string
+	// PriorHashes are the forms the file may have had just before the command;
+	// the daemon advances only an actor whose read-hash is one of them.
+	PriorHashes []string
+	// AllowUnread is set when the file was absent or git-clean before, so there
+	// was no uncommitted change for the actor to have missed.
+	AllowUnread bool
+}
+
+// ReconcileTargets attributes a shell command's writes by content delta. before
+// holds the hashes of the files dirty just before the command, after the hashes
+// of every file it may have written, and committed the possible on-disk hashes
+// of files that were clean before (a file in neither did not exist). A file the
+// command left untouched (a human's out-of-band edit, say) is excluded. The
+// result is sorted for determinism.
+func ReconcileTargets(before, after map[string]string, committed map[string][]string) []Rewrite {
+	var out []Rewrite
 	for p, h := range after {
-		if before[p] != h {
-			out = append(out, p)
+		prior, wasDirty := before[p]
+		priors := []string{prior} // "" when the file did not exist
+		if blobs, wasClean := committed[p]; wasClean && !wasDirty {
+			priors = blobs
+		} else if h == prior || prior == UnknownHash {
+			continue
 		}
+		out = append(out, Rewrite{
+			Path: p, NewHash: h, PriorHashes: priors,
+			// Clean before and content unchanged (a mode change): nothing was
+			// rewritten, so an actor that never read it still has not.
+			AllowUnread: (!wasDirty || prior == "") && !slices.Contains(priors, h),
+		})
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
 }
 
-// ParseGitStatusPorcelain extracts the changed file paths from the output of
-// `git status --porcelain`. Each line is "XY <path>", with renames written as
-// "XY <old> -> <new>"; for a rename the new path is taken. git C-quotes any path
-// with unusual bytes (a non-ASCII byte is octal-escaped under the default
-// core.quotepath; a space forces quoting regardless), so a quoted field is
-// decoded back to the real on-disk name — otherwise the reconcile key would
-// never match what the edit tool sent.
-func ParseGitStatusPorcelain(out string) []string {
-	var paths []string
-	for _, line := range strings.Split(out, "\n") {
-		if len(line) < 4 {
+// ParseGitStatus extracts HEAD's commit ("" before the first one) and the
+// changed paths from `git status --porcelain=v2 --branch --no-renames -z`.
+func ParseGitStatus(out string) (head string, paths []string) {
+	// Space-separated fields before the path, by record type.
+	fields := map[byte]int{'1': 8, 'u': 10, '?': 1}
+	for _, rec := range strings.Split(out, "\x00") {
+		if oid, ok := strings.CutPrefix(rec, "# branch.oid "); ok && oid != "(initial)" {
+			head = oid
+		}
+		if rec == "" || fields[rec[0]] == 0 {
 			continue
 		}
-		p := strings.TrimSpace(line[3:]) // drop the two status columns and the space
-		if idx := strings.Index(p, " -> "); idx >= 0 {
-			p = p[idx+len(" -> "):]
-		}
-		p = unquoteGitPath(p)
-		if p != "" {
-			paths = append(paths, p)
+		if f := strings.SplitN(rec, " ", fields[rec[0]]+1); len(f) == fields[rec[0]]+1 {
+			paths = append(paths, f[len(f)-1])
 		}
 	}
-	return paths
+	return head, paths
 }
 
-// unquoteGitPath decodes a git C-quoted path ("...") back to its literal bytes,
-// handling the standard escapes and \NNN octal (which reconstructs octal-escaped
-// UTF-8). A path git left unquoted is returned unchanged.
-func unquoteGitPath(s string) string {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
-		return s
-	}
-	inner := s[1 : len(s)-1]
-	var b []byte
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c != '\\' {
-			b = append(b, c)
-			continue
+// OnlyCommits reports whether HEAD moved away from the commit from solely by
+// plain commits, given `git log -g --format="%H %gs"` output (newest first). A
+// pull, merge, checkout or reset brings in content the actor did not write.
+func OnlyCommits(from, reflog string) bool {
+	for _, line := range strings.Split(reflog, "\n") {
+		commit, subject, _ := strings.Cut(line, " ")
+		if commit == from {
+			return true
 		}
-		i++
-		if i >= len(inner) {
+		if !strings.HasPrefix(subject, "commit: ") && !strings.HasPrefix(subject, "commit (amend): ") {
+			return false
+		}
+	}
+	return false
+}
+
+// CommittedHashes returns, per path, the hashes a clean file may have on disk,
+// given `git cat-file --batch` output for exactly those paths in order. Line
+// endings may or may not be converted on checkout (core.autocrlf), so both the
+// blob and its CRLF form count. Paths git reports missing are left out.
+// shortcut: other checkout filters (LFS, ident) match neither form, so such a
+// file is not reconciled; ask git for the filtered form if that matters.
+func CommittedHashes(paths []string, batch []byte) map[string][]string {
+	m := make(map[string][]string)
+	for _, p := range paths {
+		header, rest, ok := bytes.Cut(batch, []byte("\n"))
+		if !ok {
 			break
 		}
-		switch e := inner[i]; e {
-		case 'a':
-			b = append(b, '\a')
-		case 'b':
-			b = append(b, '\b')
-		case 't':
-			b = append(b, '\t')
-		case 'n':
-			b = append(b, '\n')
-		case 'v':
-			b = append(b, '\v')
-		case 'f':
-			b = append(b, '\f')
-		case 'r':
-			b = append(b, '\r')
-		case '"', '\\':
-			b = append(b, e)
-		default:
-			if e >= '0' && e <= '7' { // \NNN octal, up to three digits
-				val := int(e - '0')
-				for k := 0; k < 2 && i+1 < len(inner) && inner[i+1] >= '0' && inner[i+1] <= '7'; k++ {
-					i++
-					val = val*8 + int(inner[i]-'0')
-				}
-				b = append(b, byte(val))
-			} else {
-				b = append(b, e) // unknown escape: keep the char verbatim
-			}
+		batch = rest
+		f := strings.Fields(string(header))
+		if len(f) < 3 || f[len(f)-2] != "blob" {
+			continue // "<object> missing"
+		}
+		size, err := strconv.Atoi(f[len(f)-1])
+		if err != nil || size >= len(batch) {
+			break
+		}
+		blob := batch[:size]
+		batch = batch[size+1:]
+		m[p] = []string{hashing.Hash(blob)}
+		if crlf := bytes.ReplaceAll(blob, []byte("\n"), []byte("\r\n")); !bytes.Contains(blob, []byte("\r\n")) && len(crlf) != size {
+			m[p] = append(m[p], hashing.Hash(crlf))
 		}
 	}
-	return string(b)
+	return m
 }

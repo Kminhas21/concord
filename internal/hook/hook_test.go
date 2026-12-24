@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Kminhas21/concord/internal/hashing"
 	"github.com/Kminhas21/concord/internal/hook"
 )
 
@@ -101,31 +102,35 @@ func TestExtractPredictedPaths(t *testing.T) {
 }
 
 func TestReconcileTargets(t *testing.T) {
-	// before = dirty-file hashes snapshotted just before the shell command;
-	// after = dirty-file hashes just after. A path is a reconcile target iff the
-	// command actually wrote it: its content appeared or changed during the
-	// command. A file already dirty and left untouched (a human's out-of-band
-	// edit the command did not touch) must NOT be reconciled — that is the US3
-	// protection.
 	before := map[string]string{
-		"src/victim.go":    "human2", // human dirtied this before the command; command leaves it
-		"src/rewritten.go": "old3",   // dirty before; the command rewrites it
+		"victim.go":    "human2", // a human's edit the command left alone
+		"rewritten.go": "old3",
+		"unhashed.go":  hook.UnknownHash,
+		"removed.go":   "", // already deleted; the command recreated it
 	}
 	after := map[string]string{
-		"src/victim.go":    "human2", // unchanged by the command -> must be excluded
-		"src/rewritten.go": "new4",   // content changed -> reconcile
-		"src/created.go":   "fresh5", // new since the snapshot -> the command wrote it -> reconcile
+		"victim.go":    "human2",
+		"rewritten.go": "new4",
+		"unhashed.go":  "new",
+		"removed.go":   "new",
+		"clean.go":     "new6",
+		"chmod.go":     "blob7", // clean before, only its mode changed
+		"created.go":   "fresh5",
 	}
-	got := hook.ReconcileTargets(before, after)
-	want := []string{"src/created.go", "src/rewritten.go"} // sorted, victim excluded
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ReconcileTargets = %v, want %v", got, want)
+	committed := map[string][]string{
+		"clean.go":     {"blob6", "crlf6"},
+		"chmod.go":     {"blob7"},
+		"rewritten.go": {"blob3"}, // dirty before: the committed form is not the prior
 	}
-
-	// A file dirty before but clean after (command reverted it, or git no longer
-	// lists it) is absent from `after` and must not be reconciled.
-	if got := hook.ReconcileTargets(map[string]string{"a.go": "h1"}, map[string]string{}); len(got) != 0 {
-		t.Fatalf("ReconcileTargets over an empty after = %v, want none", got)
+	want := []hook.Rewrite{
+		{Path: "chmod.go", NewHash: "blob7", PriorHashes: []string{"blob7"}},
+		{Path: "clean.go", NewHash: "new6", PriorHashes: []string{"blob6", "crlf6"}, AllowUnread: true},
+		{Path: "created.go", NewHash: "fresh5", PriorHashes: []string{""}, AllowUnread: true},
+		{Path: "removed.go", NewHash: "new", PriorHashes: []string{""}, AllowUnread: true},
+		{Path: "rewritten.go", NewHash: "new4", PriorHashes: []string{"old3"}},
+	}
+	if got := hook.ReconcileTargets(before, after, committed); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReconcileTargets = %+v, want %+v", got, want)
 	}
 }
 
@@ -148,28 +153,53 @@ func TestSnapshotName(t *testing.T) {
 	}
 }
 
-func TestParseGitStatusPorcelain(t *testing.T) {
-	out := " M cmd/concord/main.go\n?? new/file.go\nR  old/name.go -> new/name.go\n"
-	got := hook.ParseGitStatusPorcelain(out)
-	want := []string{"cmd/concord/main.go", "new/file.go", "new/name.go"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ParseGitStatusPorcelain = %v, want %v", got, want)
+func TestParseGitStatus(t *testing.T) {
+	// Record layouts from git-status(1), porcelain v2 with -z: paths are verbatim.
+	out := strings.Join([]string{
+		"# branch.oid 1f4c",
+		"# branch.head main",
+		"1 .M N... 100644 100644 100644 aaa aaa cmd/main.go",
+		"1 D. N... 100644 000000 000000 aaa 000 old name.go",
+		"u UU N... 100644 100644 100644 100644 aaa bbb ccc merge -> d.go",
+		"? new/caf\u00e9 \"x\".go",
+		"",
+	}, "\x00")
+	head, got := hook.ParseGitStatus(out)
+	want := []string{"cmd/main.go", "old name.go", "merge -> d.go", "new/caf\u00e9 \"x\".go"}
+	if head != "1f4c" || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseGitStatus = %q %#v, want 1f4c %#v", head, got, want)
+	}
+	if head, got := hook.ParseGitStatus("# branch.oid (initial)\x00"); head != "" || got != nil {
+		t.Fatalf("ParseGitStatus before the first commit = %q %v, want none", head, got)
 	}
 }
 
-func TestParseGitStatusPorcelainUnquotes(t *testing.T) {
-	// git quotes paths with unusual bytes (C-style): non-ASCII is octal-escaped
-	// under the default core.quotepath, and spaces force quoting regardless. The
-	// decoded path must equal the real on-disk name, or the reconcile key never
-	// matches what the edit tool sent.
-	out := "" +
-		"?? \"caf\\303\\251.go\"\n" + // octal-escaped UTF-8 "café.go"
-		"?? \"with space.go\"\n" + // quoted only for the space, no escapes
-		"R  \"old name.go\" -> \"new name.go\"\n" + // quoted rename: take the new path
-		" M plain/unquoted.go\n" // plain path is untouched
-	got := hook.ParseGitStatusPorcelain(out)
-	want := []string{"café.go", "with space.go", "new name.go", "plain/unquoted.go"}
+func TestOnlyCommits(t *testing.T) {
+	for _, tc := range []struct {
+		reflog string
+		want   bool
+	}{
+		{"c2 commit: b\nc1 commit (amend): a\nc0 pull: Fast-forward", true},
+		{"c2 commit: b\nc1 pull: Fast-forward\nc0 commit: a", false},
+		{"c1 commit (merge): Merge branch 'theirs'\nc0 commit: a", false},
+		{"c2 commit: b", false}, // the old HEAD is not in the reflog
+		{"", false},
+	} {
+		if got := hook.OnlyCommits("c0", tc.reflog); got != tc.want {
+			t.Errorf("OnlyCommits(%q) = %v, want %v", tc.reflog, got, tc.want)
+		}
+	}
+}
+
+func TestCommittedHashes(t *testing.T) {
+	batch := "aaa blob 4\na\nb\n\nhead:no such missing\nbbb blob 3\nx\r\n\nccc blob 0\n\n"
+	got := hook.CommittedHashes([]string{"lf", "no such", "crlf", "empty"}, []byte(batch))
+	want := map[string][]string{
+		"lf":    {hashing.Hash([]byte("a\nb\n")), hashing.Hash([]byte("a\r\nb\r\n"))},
+		"crlf":  {hashing.Hash([]byte("x\r\n"))},
+		"empty": {hashing.Hash(nil)},
+	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ParseGitStatusPorcelain = %#v, want %#v", got, want)
+		t.Fatalf("CommittedHashes = %v, want %v", got, want)
 	}
 }

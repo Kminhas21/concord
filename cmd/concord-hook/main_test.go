@@ -43,88 +43,6 @@ func hashOf(t *testing.T, path string) string {
 	return h
 }
 
-// TestShellReconcileAttributesByContentDelta exercises the whole cross-process
-// snapshot mechanism (ADR-0008, T12) end to end: snapshotDirtyState writes the
-// before-command hashes to a temp file, and reconcileShellWrites reads that file
-// back and attributes writes by content delta. It proves the US3 protection —
-// a file the human dirtied out of band and the command left untouched is NOT
-// reconciled — while the command's own write IS. This is the load-bearing disk
-// path that the pure ReconcileTargets unit test does not cover.
-func TestShellReconcileAttributesByContentDelta(t *testing.T) {
-	// In-process daemon backed by a real Dragonfly; point the hook client at it.
-	addr := test.StartDragonfly(t)
-	rs := store.NewRedisStore(addr, time.Minute)
-	svc := coordination.NewService(rs, rs)
-	mux := http.NewServeMux()
-	p, h := concordv1connect.NewCoordinationServiceHandler(svc)
-	mux.Handle(p, h)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	t.Setenv("CONCORD_ADDR", strings.TrimPrefix(srv.URL, "http://"))
-	c := newClient()
-
-	// A git working tree, entered so repoRoot() resolves to it.
-	dir := t.TempDir()
-	t.Chdir(dir)
-	mustGit(t, dir, "init", "-q")
-	mustGit(t, dir, "config", "user.email", "t@t")
-	mustGit(t, dir, "config", "user.name", "t")
-	if err := os.WriteFile("foo.go", []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile("bar.go", []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mustGit(t, dir, "add", "-A")
-	mustGit(t, dir, "commit", "-qm", "init")
-
-	ctx := context.Background()
-	const actor = "it-actor"
-
-	// A read foo at v1.
-	if _, err := c.RecordRead(ctx, connect.NewRequest(&concordv1.RecordReadRequest{
-		ActorId: actor, Path: canonical("foo.go"), Hash: hashOf(t, "foo.go"),
-	})); err != nil {
-		t.Fatal(err)
-	}
-
-	// The human edits foo out of band (v2) before the shell command runs.
-	if err := os.WriteFile("foo.go", []byte("v2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// A's shell command: snapshot the dirty tree (foo already dirty at v2), then
-	// the command writes only bar.go. Reconcile must attribute only bar.
-	snapshotDirtyState(ctx, actor)
-	if err := os.WriteFile("bar.go", []byte("v2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	reconcileShellWrites(ctx, c, actor)
-
-	// foo was the human's change, excluded from reconcile, so A's read-hash is
-	// still v1 and its edit of foo must be BLOCKED (the US3 protection).
-	fooResp, err := c.CheckEdit(ctx, connect.NewRequest(&concordv1.CheckEditRequest{
-		ActorId: actor, Path: canonical("foo.go"), CurrentHash: hashOf(t, "foo.go"),
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fooResp.Msg.GetAllowed() {
-		t.Fatal("US3 clobber: A's edit of the human-dirtied foo.go was allowed; reconcile misattributed it")
-	}
-
-	// bar was the command's own write, reconciled, so A's edit of bar is ALLOWED.
-	barResp, err := c.CheckEdit(ctx, connect.NewRequest(&concordv1.CheckEditRequest{
-		ActorId: actor, Path: canonical("bar.go"), CurrentHash: hashOf(t, "bar.go"),
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !barResp.Msg.GetAllowed() {
-		t.Fatalf("A's edit of its own shell-written bar.go was blocked: %q", barResp.Msg.GetMessage())
-	}
-}
-
 func TestDaemonURL(t *testing.T) {
 	for _, c := range []struct{ addr, want string }{
 		{"", "http://" + rpcaddr.Default},
@@ -165,30 +83,32 @@ func TestHookHelper(t *testing.T) {
 	if os.Getenv("CONCORD_HOOK_HELPER") != "1" {
 		t.Skip("re-exec helper")
 	}
-	os.Args = []string{"concord-hook", "pre-tool-use"}
+	os.Args = []string{"concord-hook", os.Getenv("CONCORD_HOOK_SUBCOMMAND")}
 	main()
 }
 
-// runPreToolUse runs `concord-hook pre-tool-use` on an Edit of path, returning
-// exit code and stderr.
-func runPreToolUse(t *testing.T, addr, token, path string) (int, string) {
+// runHook runs one concord-hook process in dir with the given stdin.
+func runHook(t *testing.T, dir, subcommand string, stdin []byte, env ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$")
-	cmd.Env = append(os.Environ(), "CONCORD_HOOK_HELPER=1", "CONCORD_ADDR="+addr, "CONCORD_TOKEN="+token)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "CONCORD_HOOK_HELPER=1", "CONCORD_HOOK_SUBCOMMAND="+subcommand), env...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		t.Fatal(err)
+	}
+	return cmd.ProcessState.ExitCode(), out.String(), errOut.String()
+}
+
+// runPreToolUse runs the pre-edit check on path.
+func runPreToolUse(t *testing.T, addr, token, path string) (code int, stdout, stderr string) {
+	t.Helper()
 	in, _ := json.Marshal(map[string]any{
 		"session_id": "s", "tool_name": "Edit", "tool_input": map[string]any{"file_path": path},
 	})
-	cmd.Stdin = bytes.NewReader(in)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	return code, stderr.String()
+	return runHook(t, "", "pre-tool-use", in, "CONCORD_ADDR="+addr, "CONCORD_TOKEN="+token)
 }
 
 func TestPreToolUseThroughAuth(t *testing.T) {
@@ -218,10 +138,10 @@ func TestPreToolUseThroughAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code, stderr := runPreToolUse(t, srv.URL, "wrong", file); code != 0 || !strings.Contains(stderr, "concord: auth rejected — edits UNPROTECTED, check CONCORD_TOKEN") {
+	if code, _, stderr := runPreToolUse(t, srv.URL, "wrong", file); code != 0 || !strings.Contains(stderr, "concord: auth rejected — edits UNPROTECTED, check CONCORD_TOKEN") {
 		t.Errorf("wrong token: exit=%d stderr=%q, want 0 + UNPROTECTED warning", code, stderr)
 	}
-	if code, stderr := runPreToolUse(t, srv.URL, "s3cret\n", file); code != 2 {
+	if code, _, stderr := runPreToolUse(t, srv.URL, "s3cret\n", file); code != 2 {
 		t.Errorf("right token, stale edit: exit=%d stderr=%q, want 2 (blocked)", code, stderr)
 	}
 }

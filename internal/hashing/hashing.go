@@ -22,6 +22,11 @@ func HashFile(path string) (hash string, exists bool, err error) {
 	if err != nil {
 		return "", false, err
 	}
+	return Hash(data), true, nil
+}
+
+// Hash returns the hex-encoded SHA-256 of data.
+func Hash(data []byte) string {
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), true, nil
+	return hex.EncodeToString(sum[:])
 }
