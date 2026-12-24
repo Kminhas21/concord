@@ -10,6 +10,11 @@
         "//": "Snapshots the dirty tree before a shell command so the PostToolUse sweep reconciles only what the command itself wrote (ADR-0008). Required for correct US3 protection.",
         "matcher": "Bash|PowerShell",
         "hooks": [{ "type": "command", "command": "concord-hook pre-tool-use", "timeout": 15 }]
+      },
+      {
+        "//": "Keeps the delegation prompt for the SubagentStart hook, whose own input carries no prompt (ADR-0005).",
+        "matcher": "Agent|Task",
+        "hooks": [{ "type": "command", "command": "concord-hook pre-tool-use", "timeout": 15 }]
       }
     ],
     "PostToolUse": [

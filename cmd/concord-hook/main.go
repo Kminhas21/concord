@@ -145,13 +145,18 @@ func failOpen(warning string) {
 	os.Exit(0)
 }
 
-// preToolUse runs the version check on edit tools, and on shell tools snapshots
+// preToolUse runs the version check on edit tools, stashes the prompt of a
+// delegation for the subagent it starts, and on shell tools snapshots
 // the working tree's dirty-file hashes so the PostToolUse sweep can attribute
 // the command's own writes. It exits 2 to block a stale edit, and fails open
 // (exit 0, with a visible warning) if the check could not run.
 func preToolUse(ctx context.Context, in hook.Input) {
 	if hook.IsShellTool(in.ToolName) {
 		snapshotDirtyState(ctx, in)
+		os.Exit(0)
+	}
+	if hook.IsDelegation(in.ToolName) {
+		stashDelegation(in)
 		os.Exit(0)
 	}
 	raw := in.EditPath()
@@ -216,19 +221,68 @@ func postToolUse(ctx context.Context, in hook.Input) {
 	os.Exit(0)
 }
 
-// subagentStart registers the predicted footprint from the delegation prompt.
+// subagentStart registers the predicted footprint from the delegation prompt
+// stashed for this subagent. With none (a resumed subagent, say) it makes no RPC.
 // Best-effort; always exits 0.
 func subagentStart(ctx context.Context, in hook.Input) {
-	if in.Prompt != "" {
-		ctx, cancel := context.WithTimeout(ctx, rpcBudget)
-		defer cancel()
-		_, _ = newClient().RegisterPredicted(ctx, connect.NewRequest(&concordv1.RegisterPredictedRequest{
-			ActorId:        in.ActorID(),
-			IntentText:     in.Prompt,
-			PredictedPaths: hook.ExtractPredictedPaths(in.Prompt),
-		}))
+	if in.AgentID == "" {
+		os.Exit(0)
 	}
+	prompt := claimDelegation(in)
+	if prompt == "" {
+		os.Exit(0)
+	}
+	paths := hook.ExtractPredictedPaths(prompt)
+	for i, p := range paths {
+		paths[i] = canonical(p)
+	}
+	ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+	defer cancel()
+	_, _ = newClient().RegisterPredicted(ctx, connect.NewRequest(&concordv1.RegisterPredictedRequest{
+		ActorId: in.AgentID, IntentText: prompt, PredictedPaths: paths,
+	}))
 	os.Exit(0)
+}
+
+// delegationMaxAge bounds how long a stashed prompt waits for its subagent, so
+// one whose Agent call was denied is not taken for a later one.
+const delegationMaxAge = 2 * time.Minute
+
+// stashDelegation leaves an Agent call's prompt for the SubagentStart hook.
+// Names sort by time, so subagents of one type claim in delegation order.
+func stashDelegation(in hook.Input) {
+	removeOld("concord-delegation-*", delegationMaxAge)
+	if in.ToolInput.Prompt == "" {
+		return
+	}
+	name := fmt.Sprintf("%s%020d-%d.txt", in.DelegationPrefix(), time.Now().UnixNano(), os.Getpid())
+	path := filepath.Join(os.TempDir(), name)
+	// Renamed into place so a concurrent claim never reads half a prompt.
+	if os.WriteFile(path+".tmp", []byte(in.ToolInput.Prompt), 0o600) == nil {
+		_ = os.Rename(path+".tmp", path)
+	}
+}
+
+// claimDelegation takes the oldest prompt stashed for in's agent type, or "".
+func claimDelegation(in hook.Input) string {
+	removeOld("concord-delegation-*", delegationMaxAge)
+	files, _ := filepath.Glob(filepath.Join(os.TempDir(), in.DelegationPrefix()+"*.txt"))
+	for _, f := range files { // Glob sorts, and names sort by time
+		// Exclusive creation has one winner on every platform; removing or
+		// renaming the prompt itself can succeed twice on Windows.
+		claim, err := os.OpenFile(f+".claim", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			continue
+		}
+		_ = claim.Close()
+		prompt, err := os.ReadFile(f)
+		_ = os.Remove(f) // before the claim, so a late claimant finds no prompt
+		_ = os.Remove(f + ".claim")
+		if err == nil {
+			return string(prompt)
+		}
+	}
+	return ""
 }
 
 // recordRead hashes the file at fsPath and records it under the daemon key

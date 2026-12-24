@@ -21,18 +21,20 @@ type ToolInput struct {
 	// file_path.
 	NotebookPath string `json:"notebook_path"`
 	Command      string `json:"command"`
+	// Prompt and SubagentType are set on the Agent tool.
+	Prompt       string `json:"prompt"`
+	SubagentType string `json:"subagent_type"`
 }
 
 // Input is the subset of Claude Code hook stdin JSON that concord consumes.
 type Input struct {
 	SessionID string    `json:"session_id"`
+	PromptID  string    `json:"prompt_id"`
 	AgentID   string    `json:"agent_id"`
+	AgentType string    `json:"agent_type"`
 	ToolName  string    `json:"tool_name"`
 	ToolUseID string    `json:"tool_use_id"`
 	ToolInput ToolInput `json:"tool_input"`
-	// Prompt carries a subagent's delegation prompt on SubagentStart. Its exact
-	// field name is unverified against the SubagentStart schema (see T09b note).
-	Prompt string `json:"prompt"`
 }
 
 // ActorID resolves the identity concord keys on: a subagent's agent_id when
@@ -73,6 +75,25 @@ var shellTools = map[string]bool{
 // IsShellTool reports whether name is a shell tool whose writes are reconciled
 // via the git-status sweep.
 func IsShellTool(name string) bool { return shellTools[name] }
+
+// IsDelegation reports whether name is the tool that starts a subagent (Task is
+// its older name).
+func IsDelegation(name string) bool { return name == "Agent" || name == "Task" }
+
+// DelegationPrefix is the base-filename prefix under which delegation prompts
+// wait to be claimed by the subagent they start. PreToolUse knows the prompt but
+// not the agent id, SubagentStart the reverse; session, user prompt and agent
+// type are what both carry.
+func (i Input) DelegationPrefix() string {
+	agentType := i.AgentType
+	if i.ToolInput.Prompt != "" { // the Agent call: agent_type is the caller's own
+		agentType = i.ToolInput.SubagentType
+		if agentType == "" {
+			agentType = "general-purpose"
+		}
+	}
+	return "concord-delegation-" + hashing.Hash([]byte(i.SessionID+"\x00"+i.PromptID+"\x00"+agentType)) + "-"
+}
 
 // RecordReads reports whether read footprint should be recorded, from the
 // value of CONCORD_RECORD_READS. It is the opt-in for exploration dedup: off by
@@ -124,19 +145,21 @@ func CanonicalPath(root, p string, caseInsensitive bool) string {
 	return RepoRelative(FoldCase(root, caseInsensitive), FoldCase(p, caseInsensitive))
 }
 
-// pathLikeToken matches whitespace-free tokens that contain a slash — the
-// conservative shape of a repo-relative path in free-text prompts.
-var pathLikeToken = regexp.MustCompile(`[A-Za-z0-9_.\-/]*/[A-Za-z0-9_.\-/]+`)
+// pathLikeToken matches whitespace-free tokens that contain a slash (or
+// backslash), with an optional drive letter — the conservative shape of a path in
+// free-text prompts.
+var pathLikeToken = regexp.MustCompile(`(?:\b[A-Za-z]:)?[A-Za-z0-9_.\-/\\]*[/\\][A-Za-z0-9_.\-/\\]+`)
 
 // ExtractPredictedPaths pulls path-like tokens out of a delegation prompt for
 // the predicted footprint. It is deliberately conservative (a token must
 // contain a slash) since the predicted footprint is advisory; missing a path
-// only weakens dedup, never correctness. Results are de-duplicated in order.
+// only weakens dedup, never correctness. Results are as written (an absolute path
+// stays absolute, for CanonicalPath to resolve), de-duplicated in order.
 func ExtractPredictedPaths(prompt string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, m := range pathLikeToken.FindAllString(prompt, -1) {
-		m = strings.Trim(m, "/.,")
+		m = strings.TrimPrefix(strings.TrimRight(m, `/\.`), "./")
 		if m != "" && !seen[m] {
 			seen[m] = true
 			out = append(out, m)

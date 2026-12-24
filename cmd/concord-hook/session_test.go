@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -10,11 +11,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	concordv1 "github.com/Kminhas21/concord/gen/concord/v1"
 	"github.com/Kminhas21/concord/gen/concord/v1/concordv1connect"
 	"github.com/Kminhas21/concord/internal/coordination"
+	"github.com/Kminhas21/concord/internal/hook"
 	"github.com/Kminhas21/concord/internal/store"
 	"github.com/Kminhas21/concord/test"
 )
@@ -448,11 +453,158 @@ func TestHungDaemonDoesNotStallTheHook(t *testing.T) {
 
 func TestSampleSettingsBoundEveryHook(t *testing.T) {
 	for _, h := range [][2]string{
-		{"PreToolUse", "Edit"}, {"PreToolUse", "Bash"}, {"PostToolUse", "Bash"},
+		{"PreToolUse", "Edit"}, {"PreToolUse", "Bash"}, {"PreToolUse", "Agent"}, {"PostToolUse", "Bash"},
 		{"PostToolUseFailure", "Bash"}, {"SubagentStart", ""},
 	} {
 		if subcommand, timeout := sampleHook(t, h[0], h[1]); subcommand == "" || timeout < 1 || timeout > 30 {
 			t.Errorf("%s %s: subcommand=%q timeout=%d, want a wired hook with a timeout of at most 30s", h[0], h[1], subcommand, timeout)
 		}
+	}
+}
+
+// delegate fires the PreToolUse hook of an Agent call. An empty agentType is
+// omitted, as when the orchestrator names none.
+func (s *session) delegate(promptID, toolUseID, agentType, prompt string) {
+	s.t.Helper()
+	input := map[string]any{"description": "d", "prompt": prompt}
+	if agentType != "" {
+		input["subagent_type"] = agentType
+	}
+	code, stdout, stderr := s.hook(payload(s.t, "PreToolUse", "Agent", map[string]any{
+		"session_id": s.actor, "prompt_id": promptID, "tool_use_id": toolUseID, "tool_input": input,
+	}))
+	if code != 0 || stdout+stderr != "" {
+		s.t.Errorf("delegation hook: exit=%d stdout=%q stderr=%q, want a silent 0", code, stdout, stderr)
+	}
+}
+
+func (s *session) startSubagent(promptID, agentID, agentType string) {
+	s.t.Helper()
+	code, stdout, stderr := s.hook(payload(s.t, "SubagentStart", "", map[string]any{
+		"session_id": s.actor, "prompt_id": promptID, "agent_id": s.actor + agentID, "agent_type": agentType,
+	}))
+	if code != 0 || stdout+stderr != "" {
+		s.t.Errorf("subagent start hook: exit=%d stdout=%q stderr=%q, want a silent 0", code, stdout, stderr)
+	}
+}
+
+// intent returns what the registry holds for a subagent, queried for paths.
+func (s *session) intent(agentID string, paths ...string) *concordv1.IntentMatch {
+	s.t.Helper()
+	c := concordv1connect.NewCoordinationServiceClient(http.DefaultClient, s.url)
+	resp, err := c.QueryIntent(context.Background(), connect.NewRequest(&concordv1.QueryIntentRequest{Paths: paths}))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for _, m := range resp.Msg.GetMatches() {
+		if m.GetActorId() == s.actor+agentID {
+			return m
+		}
+	}
+	return nil
+}
+
+func (s *session) wantIntent(agentID, text string) {
+	s.t.Helper()
+	if got := s.intent(agentID).GetIntentText(); got != text {
+		s.t.Errorf("intent of %s = %q, want %q", agentID, got, text)
+	}
+}
+
+// TestDelegationRegistersPredictedFootprint pairs the Agent tool call, which
+// carries the prompt, with SubagentStart, which carries the agent id (issue #23).
+func TestDelegationRegistersPredictedFootprint(t *testing.T) {
+	url := startDaemon(t)
+	for name, tc := range map[string]func(s *session){
+		"intent text and canonical paths under the subagent's id": func(s *session) {
+			prompt := "Refactor src/Auth/login.go and " + filepath.Join(s.dir, "pkg", "db.go") + "."
+			s.delegate("p1", "toolu_1", "Explore", prompt)
+			s.startSubagent("p1", "a", "Explore")
+			s.wantIntent("a", prompt)
+			keys := []string{hook.FoldCase("src/Auth/login.go", caseInsensitiveFS), "pkg/db.go"}
+			if m := s.intent("a", "pkg/db.go"); !slices.Equal(m.GetPaths(), keys) || !m.GetPathOverlap() {
+				s.t.Errorf("predicted paths = %q overlap=%v, want %q overlapping", m.GetPaths(), m.GetPathOverlap(), keys)
+			}
+		},
+		"a predicted write is not divergent": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "Edit src/Auth/login.go")
+			s.startSubagent("p1", "a", "Explore")
+			sub := *s
+			sub.actor += "a"
+			sub.shell(func() { s.write("src/Auth/login.go", "x"); s.write("other/x.go", "x") })
+			if got := s.intent("a").GetDivergentPaths(); !slices.Equal(got, []string{"other/x.go"}) {
+				s.t.Errorf("divergent paths = %q, want only other/x.go", got)
+			}
+		},
+		"parallel subagents of different types": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "look around")
+			s.delegate("p1", "toolu_2", "", "do the work")
+			s.startSubagent("p1", "b", "general-purpose")
+			s.startSubagent("p1", "a", "Explore")
+			s.wantIntent("a", "look around")
+			s.wantIntent("b", "do the work")
+		},
+		"subagents of one type start in delegation order": func(s *session) {
+			s.delegate("p1", "toolu_2", "Explore", "first")
+			s.delegate("p1", "toolu_1", "Explore", "second")
+			s.startSubagent("p1", "a", "Explore")
+			s.startSubagent("p1", "b", "Explore")
+			s.wantIntent("a", "first")
+			s.wantIntent("b", "second")
+		},
+		"subagents that start at once each claim one delegation": func(s *session) {
+			agents := []string{"a", "b", "c", "d"}
+			for _, a := range agents {
+				s.delegate("p1", "toolu_"+a, "Explore", "task "+a)
+			}
+			var wg sync.WaitGroup
+			for _, a := range agents {
+				wg.Add(1)
+				go func() { defer wg.Done(); s.startSubagent("p1", a, "Explore") }()
+			}
+			wg.Wait()
+			var got []string
+			for _, a := range agents {
+				got = append(got, s.intent(a).GetIntentText())
+			}
+			slices.Sort(got)
+			if want := []string{"task a", "task b", "task c", "task d"}; !slices.Equal(got, want) {
+				s.t.Errorf("intents = %q, want each of %q once", got, want)
+			}
+		},
+		"no matching delegation": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "look around")
+			s.startSubagent("p1", "a", "Plan")
+			s.startSubagent("p1", "b", "Explore")
+			s.startSubagent("p1", "c", "Explore") // a resumed subagent
+			if s.intent("a") != nil || s.intent("c") != nil {
+				s.t.Error("a subagent without a delegation got an intent record")
+			}
+		},
+		"a denied delegation from an earlier prompt": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "denied")
+			s.delegate("p2", "toolu_2", "Explore", "approved")
+			s.startSubagent("p2", "a", "Explore")
+			s.wantIntent("a", "approved")
+		},
+		"a denied delegation ages out": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "denied")
+			old := time.Now().Add(-time.Hour)
+			files, _ := filepath.Glob(filepath.Join(s.tmp, "concord-*"))
+			for _, f := range files {
+				if err := os.Chtimes(f, old, old); err != nil {
+					s.t.Fatal(err)
+				}
+			}
+			s.startSubagent("p1", "a", "Explore")
+			if len(files) != 1 || s.intent("a") != nil {
+				s.t.Errorf("%d stash files, intent %v; want one, ignored", len(files), s.intent("a"))
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tc(newSession(t, url))
+		})
 	}
 }

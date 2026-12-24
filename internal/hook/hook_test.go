@@ -101,6 +101,15 @@ func TestExtractPredictedPaths(t *testing.T) {
 	}
 }
 
+func TestExtractPredictedPathsKeepsAbsoluteAndDotPaths(t *testing.T) {
+	prompt := `Fix C:\repo\src\a.go, C:/repo/b/c.go, /repo/d/e.go, ./f/g.go and .github/ci.yml. See https://x.example/doc.`
+	got := hook.ExtractPredictedPaths(prompt)
+	want := []string{`C:\repo\src\a.go`, "C:/repo/b/c.go", "/repo/d/e.go", "f/g.go", ".github/ci.yml", "//x.example/doc"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExtractPredictedPaths = %q, want %q", got, want)
+	}
+}
+
 func TestReconcileTargets(t *testing.T) {
 	before := map[string]string{
 		"victim.go":    "human2", // a human's edit the command left alone
