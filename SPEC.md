@@ -23,7 +23,7 @@ Two independent layers, each doing one job (ADR-0001).
 
 **Layer 2 — the intent registry (advisory, never blocks).** Two records per actor: a *predicted footprint* written once at subagent start from the delegation prompt, and an *actual footprint* appended as the actor touches paths. It answers "is anyone already doing this?" and reports who and what. It never denies. Divergence between predicted and actual footprint is the primary signal: where real work leaves predicted scope, that gap names the coupling the partition missed.
 
-The read path for Layer 2 runs through the **orchestrator**, which queries the registry before delegating and folds the answer into the delegation prompt — because the `SubagentStart` hook cannot inject context directly (ADR-0005).
+The read path for Layer 2 runs through the **orchestrator**, which queries the registry before delegating and folds the answer into the delegation prompt — a choice made when the `SubagentStart` hook could not inject context. It now can (`additionalContext`), but injection is not built (ADR-0005).
 
 ### The guarantee (honest about scope)
 
@@ -103,7 +103,8 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 - `PostToolUse` (or read-capturing surface) → `RecordRead` on reads and `AppendActual` on writes. Edit-tool writes are recorded by default; read recording is an opt-in per-actor mode for exploration agents only (the peak-load measurement shows even all-tool recording costs ~0.5% of wall time, so the default is a cleanliness choice, not a cost one).
 - `PreToolUse` on `Bash`/`PowerShell` → snapshot the hashes of the currently-dirty files and the HEAD commit (per tool call), so the post sweep can attribute the command's own writes by content delta (ADR-0008).
 - `PostToolUse` and `PostToolUseFailure` on `Bash`/`PowerShell` → run `git status`, then `ReconcileFileChange` only for files the command created, changed or deleted since the pre snapshot, to close the Bash hole best-effort. A file a human's editor dirtied and the command left untouched is excluded, so reconciliation never advances the actor onto a change it did not make (User Story 3). With no snapshot it reconciles nothing (correctness before avoiding a false self-block). This is synchronous (it completes before the next tool call), unlike the rejected `FileChanged` hook (see the T02 spike, `docs/spikes/filechanged.md`). In a non-git directory it finds nothing, and those shell writes stay outside the guarantee.
-- The intent read path is NOT a hook: `SubagentStart` cannot inject context (ADR-0005), so the orchestrator calls `QueryIntent` itself before delegating.
+- `PreToolUse` on `Agent` keeps the delegation prompt; `SubagentStart`, which carries the agent id but no prompt, claims it → `RegisterPredicted` (ADR-0005).
+- The intent read path is NOT a hook, although `SubagentStart` could now inject context (ADR-0005): the orchestrator calls `QueryIntent` itself before delegating.
 
 **Intent matching.** Path overlap is a literal set-intersection over path tokens in Dragonfly. Semantic intent overlap is judged by the querying model from the returned candidate strings — concord embeds nothing and tunes no threshold (ADR-0006).
 

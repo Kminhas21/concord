@@ -1,13 +1,14 @@
 # The intent read path is an orchestrator query, not a hook
 
 concord's intent registry has a write path and a read path. The **write path**
-is hooked (`SubagentStart` → `RegisterPredicted`, `PostToolUse` → `AppendActual`).
+is hooked (`PreToolUse` on `Agent` keeps the delegation prompt, `SubagentStart` →
+`RegisterPredicted` with it, `PostToolUse` → `AppendActual`).
 The **read path** is not.
 
 Answering "is anyone already doing this?" must reach the *subagent's* context
-before it starts work — but the `SubagentStart` hook cannot inject context into
-the subagent (it does not support `hookSpecificOutput.additionalContext`; see
-ADR-0005). So the orchestrator does the read itself:
+before it starts work, and preferably the orchestrator's before it partitions the
+work. `SubagentStart` can now inject context (`hookSpecificOutput.additionalContext`),
+but concord does not use it (see ADR-0005). The orchestrator does the read itself:
 
 1. Before delegating a piece of work, the orchestrator calls `QueryIntent` with
    the proposed intent text and paths.
