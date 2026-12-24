@@ -15,18 +15,18 @@ jobs:
     permissions:
       contents: write # create the GitHub Release and upload archives
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # GoReleaser needs full history + tags for the changelog
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: Download modules
         run: bash scripts/retry.sh go mod download
 
-      - uses: goreleaser/goreleaser-action@v6
+      - uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2" # track the v2 line
           args: release --clean
@@ -45,13 +45,13 @@ jobs:
       contents: read # just to check out the source
       packages: write # push to GHCR (ghcr.io/<owner>/...)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: docker/setup-qemu-action@v3 # arm64 emulation on the amd64 runner
+      - uses: docker/setup-qemu-action@v4 # arm64 emulation on the amd64 runner
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -61,13 +61,13 @@ jobs:
       # `latest` automatically for non-prerelease versions (metadata-action's
       # default latest=auto).
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/kminhas21/concord
           tags: |
             type=semver,pattern={{version}}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile
@@ -80,13 +80,13 @@ jobs:
 
       # The operator image: the same Dockerfile's `operator` target, same tags.
       - id: meta-operator
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/kminhas21/concord-operator
           tags: |
             type=semver,pattern={{version}}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile
