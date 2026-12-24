@@ -7,6 +7,12 @@ These are the weak points the version check + intent registry actually have, ran
 
 > **Status (2026-09-07):** A, B, D, and H are **FIXED** and their stress probes now report OK.
 > G is an accepted design limitation (see below). F was never a problem.
+>
+> **Update (2026-12-24):** H and D were fixed only in part. H's sweep could still advance a stale
+> actor past a foreign edit (issue #21, ADR-0008 amendment), and D missed a differently cased
+> repo root (issue #26). Both are now fixed. B's predicted half never ran in a real session,
+> because `SubagentStart` carries no prompt (issue #23, ADR-0005 amendment); that is fixed too.
+> The text below is kept as first written.
 
 ## A — Concurrent `AppendActual` loses ~97% of paths (SEVERE) — ✅ FIXED
 

@@ -4,7 +4,7 @@ Tracer-bullet vertical slices derived from `SPEC.md`. Each cuts a complete path 
 
 **Two independent chains after T01** — version check (T03 → T04 / T05) and intent registry (T06 → T07 → T08) — converge at T09. T01 and T02 have no blockers and can start in parallel.
 
-Legend: every ticket is `ready-for-agent`.
+**Status:** T01–T12 are done. This file is a record of the first build; newer work is tracked in GitHub issues. Some behaviour below has since changed: issues #21–#26 changed the reconcile sweep (T05, T12) and the hook clients (T09). See the ADR-0005 and ADR-0008 amendments.
 
 ---
 
@@ -18,7 +18,7 @@ Legend: every ticket is `ready-for-agent`.
 - [x] `cmd/concord` boots on `CONCORD_ADDR` and serves Connect over localhost.
 - [x] `test` harness exposes `StartDragonfly(t)` and fails with a clear "start Docker" message when the daemon is unavailable.
 - [x] A Connect-client test calls `Ping` end-to-end and passes.
-- [x] `Makefile` targets `setup`, `generate`, `gate`; `.github/workflows/ci.yml` runs the green gate with a Dragonfly service.
+- [x] `Makefile` targets `setup`, `generate`, `gate`; `.github/workflows/ci.yml` runs the green gate; the tests boot Dragonfly themselves through testcontainers.
 
 ## T02 — `FileChanged` capability spike
 
@@ -103,7 +103,7 @@ Legend: every ticket is `ready-for-agent`.
 
 **Blocked by:** T01.
 
-- [x] Config via `CONCORD_ADDR` / `CONCORD_DRAGONFLY_ADDR` / `CONCORD_INTENT_TTL` with flag overrides; graceful shutdown.
+- [x] Config via `CONCORD_ADDR` / `CONCORD_DRAGONFLY_ADDR` / `CONCORD_INTENT_TTL` (environment only, no flags); graceful shutdown.
 - [x] `README.md` states the guarantee verbatim and the "Dragonfly is chosen for access shape, not scale" disclaimer.
 
 ## T11 — Exploration read-footprint opt-in (from code review)

@@ -24,20 +24,21 @@ uncommitted change is still caught. It holds no leases, TTLs, or fencing tokens,
 and needs no liveness detection or reaper.
 
 **Availability (honest scope): the version check fails *open*.** When the daemon
-is unreachable, or the hook cannot hash the target file, the `PreToolUse` hook
-exits 0 and the edit proceeds (with a stderr warning) — concord never bricks
-editing when its own machinery is down. In team mode a rejected team token also
-fails open, with a loud `UNPROTECTED` warning (ADR-0011). So "mandatory" means
+is unreachable or does not answer within two seconds, its store fails, or the
+hook cannot hash the target file, the `PreToolUse` hook exits 0 and the edit
+proceeds — concord never bricks editing when its own machinery is down. In team
+mode a rejected team token also fails open. Each time, the session shows a
+warning that the edit was `UNPROTECTED` (ADR-0011). So "mandatory" means
 *enforced whenever the daemon is reachable and the client is authorized*, not
-*enforced unconditionally*. Keep the daemon running
-for the guarantee to hold; a crashed daemon degrades to no protection, not to a
+*enforced unconditionally*. Keep the daemon running for the guarantee to hold; a crashed daemon degrades to no protection, not to a
 block.
 
 ## A note on Dragonfly
 
 Dragonfly is chosen for **access shape, not scale**. The state is ephemeral,
-written at a high rate, and needs literal path-token matching plus fast expiry —
-a Redis-compatible in-memory store fits it well. The live keyspace is tiny
+written at a high rate, and needs atomic set appends plus fast expiry — a
+Redis-compatible in-memory store fits it well. (Path tokens are matched in the
+daemon, not in the store.) The live keyspace is tiny
 (~12KB at the observed peak of 6 concurrent subagents; ~120KB with 10× headroom;
 see [docs/budgets.md](docs/budgets.md)). Nothing here needs Dragonfly's scale;
 the choice is about fit.
@@ -45,16 +46,17 @@ the choice is about fit.
 ## How it works
 
 concord runs as one long-lived local daemon. Claude Code invokes the thin
-`concord-hook` client at hook points; each invocation makes one RPC to the daemon:
+`concord-hook` client at hook points, and the client calls the daemon over RPC:
 
-| Hook | Tool | RPC |
+| Hook | Tool | What it does |
 |---|---|---|
 | `PreToolUse` | Edit/Write/MultiEdit/NotebookEdit | `CheckEdit` — blocks a stale edit (exit 2) |
-| `PreToolUse` | Bash/PowerShell | snapshot dirty-file hashes (for the reconcile sweep's content-delta attribution) |
-| `PostToolUse` | Read | `RecordRead` — records the read-hash |
+| `PreToolUse` | Bash/PowerShell | no RPC; snapshots HEAD and the dirty files' hashes, so the sweep can tell what the command wrote |
+| `PreToolUse` | Agent/Task | no RPC; keeps the delegation prompt for `SubagentStart`, whose own input has none |
+| `PostToolUse` | Read | `RecordRead` — records the read-hash (plus `AppendActual` with `CONCORD_RECORD_READS`) |
 | `PostToolUse` | edit tools | `RecordRead` (advance own hash) + `AppendActual` |
-| `PostToolUse` | Bash/PowerShell | `git status --porcelain` → `ReconcileFileChange` for files the command itself changed |
-| `SubagentStart` | — | `RegisterPredicted` from the delegation prompt |
+| `PostToolUse`, `PostToolUseFailure` | Bash/PowerShell | `git status` sweep → `ReconcileFileChange` + `AppendActual` for files the command created, changed or deleted; the read-hash advances only if the actor was current on the file just before (ADR-0008) |
+| `SubagentStart` | — | `RegisterPredicted` — the predicted footprint, from the kept delegation prompt |
 
 The intent **read** path is not a hook: the orchestrator calls `QueryIntent`
 before delegating and folds the answer into the delegation prompt (see
@@ -85,20 +87,40 @@ Then wire the hooks: put `concord-hook` on your `PATH` and merge
 [docs/hooks/settings.sample.json](docs/hooks/settings.sample.json) into your
 Claude Code settings. The daemon stops cleanly on Ctrl+C / SIGTERM.
 
+### Upgrading from v0.1.0
+
+- **Copy the hook settings again** from
+  [docs/hooks/settings.sample.json](docs/hooks/settings.sample.json). It has new
+  entries (`PreToolUse` on `Agent`, `PostToolUseFailure`) and a timeout on every
+  hook. Without them, predicted footprints are not registered and the writes of a
+  failed shell command are not reconciled.
+- **Update `concord` and `concord-hook` together.** If either one is old, a shell
+  command can still advance a read-hash past a change the actor never read
+  (ADR-0008).
+
 ### Releases
 
-Tagged versions publish cross-compiled binaries (linux/macOS/windows, amd64/arm64)
-to GitHub Releases via GoReleaser. To cut one: `git tag v0.1.0 && git push origin v0.1.0`.
+Pushing a version tag publishes cross-compiled binaries (linux/macOS/windows,
+amd64/arm64) to GitHub Releases via GoReleaser, and the multi-arch `concord` and
+`concord-operator` images to GHCR via buildx. Nothing is published unless all of
+CI passes on the tagged commit and the tag is `v` + the `appVersion` of both
+charts. To cut one: `git tag v0.2.0 && git push origin v0.2.0`.
 
 ### Configuration
 
-| Env var | Default | Meaning |
-|---|---|---|
-| `CONCORD_ADDR` | `127.0.0.1:8973` | Daemon listen address (loopback only). |
-| `CONCORD_DRAGONFLY_ADDR` | `127.0.0.1:6379` | Dragonfly address. |
-| `CONCORD_INTENT_TTL` | `600s` | Silence window before an untouched intent record expires. |
-| `CONCORD_METRICS_ADDR` | unset | Address to serve the Prometheus `/metrics` endpoint on (e.g. `:9464`). Empty disables telemetry entirely; coordination is unchanged. |
-| `CONCORD_RECORD_READS` | unset | Set truthy (on the hook env) to also record *read* footprint — the opt-in for exploration dedup. Off by default. |
+| Env var | Read by | Default | Meaning |
+|---|---|---|---|
+| `CONCORD_ADDR` | daemon, hook | `127.0.0.1:8973` | Daemon: listen address. Hook: daemon address, as `host:port` or a full URL. The default is loopback, for solo/local mode; hosted mode binds a network address (`:8080` in the charts, ADR-0010). Set `CONCORD_TOKEN` before you listen beyond loopback. |
+| `CONCORD_TOKEN` | daemon, hook | unset | Team token (ADR-0011). Daemon: every RPC must carry it. Hook: sent with every RPC. Empty means no authentication. |
+| `CONCORD_DRAGONFLY_ADDR` | daemon | `127.0.0.1:6379` | Dragonfly address. |
+| `CONCORD_INTENT_TTL` | daemon | `600s` | Silence window before an untouched intent record expires. |
+| `CONCORD_METRICS_ADDR` | daemon | unset | Address to serve the Prometheus `/metrics` endpoint on (e.g. `:9464`). Empty disables telemetry entirely; coordination is unchanged. |
+| `CONCORD_NATS_URL` | daemon, event-web | unset | NATS JetStream URL for domain events. Daemon: empty disables emission; coordination is unchanged. `event-web`: required. |
+| `CONCORD_EVENTWEB_ADDR` | event-web | `:8081` | Listen address of the event feed. |
+| `CONCORD_EVENTWEB_BUFFER` | event-web | `200` | How many recent events the feed keeps for a newly opened page. |
+| `CONCORD_RECORD_READS` | hook | unset | Set to `1`, `true`, `yes` or `on` to also record *read* footprint — the opt-in for exploration dedup. Off by default. |
+
+`concord-operator` takes command-line flags instead (`concord-operator --help`).
 
 ## Observability
 
@@ -124,7 +146,8 @@ latency p50/p99 per method, and a live-intents gauge. The **event feed**
 (`event-web`) is the play-by-play — every coordination decision as it happens,
 streamed over Server-Sent Events into a color-coded table you can filter by
 actor, event type, or path. Domain events flow from the daemon to NATS JetStream
-(durable, so the feed survives an `event-web` restart) and out to the browser;
+(durable, so the feed survives an `event-web` restart) and out to the browser,
+which resumes after the last event it saw when it reconnects;
 emission is best-effort and never slows or blocks a coordination decision.
 
 `make obs-smoke` is the infra verification gate: it boots the stack, drives
@@ -154,7 +177,7 @@ and `helm-unittest` (template-logic tests). It runs in CI. The one-time
 helm-unittest plugin install:
 
 ```bash
-helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false
+helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
 ```
 (`--verify=false` is only needed on Helm 4.)
 
@@ -186,11 +209,16 @@ the concord pod goes NotReady when Dragonfly is scaled to 0 and Ready again at
 - **NetworkPolicy** — `networkPolicy.enabled` (default `true`) admits Dragonfly
   ingress only from this release's concord pods. It needs a CNI that enforces
   NetworkPolicy; where unenforced it is harmless.
+- **Persistence** — Dragonfly is ephemeral by default. With
+  `dragonfly.persistence.enabled`, Kubernetes keeps the PersistentVolumeClaim
+  after `helm uninstall`; delete it yourself.
 
 ## Kubernetes (operator)
 
 Instead of `helm install` per team, apply a `TeamCoordinator` and the operator
-The operator installs from its own chart, `deploy/helm/concord-operator` (CRD, ClusterRole + binding, ServiceAccount, leader-election Role, Deployment). The image `ghcr.io/kminhas21/concord-operator` is the `operator` target of the same Dockerfile. Nothing is published until a release tag, so for a local cluster build and load both images and point the chart at the concord one:
+builds that team's coordination unit, keeps it as declared, and reports its status.
+
+The operator installs from its own chart, `deploy/helm/concord-operator` (CRD, ClusterRole + binding, ServiceAccount, leader-election Role, Deployment). The image `ghcr.io/kminhas21/concord-operator` is the `operator` target of the same Dockerfile. v0.2.0 is the first release that publishes images; until it is tagged, or to try local changes, build and load both images and point the chart at the concord one:
 
 ```bash
 docker build -f deploy/docker/Dockerfile -t ghcr.io/kminhas21/concord:dev .
@@ -215,8 +243,11 @@ kubectl get secret acme-token -o jsonpath='{.data.token}' | base64 -d   # -> CON
 ```
 
 The token Secret `<cr>-token` is generated once; set `spec.auth.secretRef` to
-use your own. Rotating a `secretRef` Secret does not roll the pods (the operator does not watch it); run `kubectl rollout restart deployment/<cr>-concord` afterwards. Deleting `<cr>-token` regenerates it and rolls the pods automatically. Deleting the CR removes the whole unit through owner-reference
-garbage collection.
+use your own. The operator rechecks a `secretRef` Secret every minute, so rotating it, or creating a missing one, takes effect within about a minute. A `TeamCoordinator` name must start with a letter, contain only lowercase letters, digits and `-`, and be at most 42 characters. Deleting `<cr>-token` regenerates it and rolls the pods automatically. Deleting the CR removes the unit's objects through owner-reference
+garbage collection, but not two things:
+
+- **The PersistentVolumeClaim**, if `spec.dataStore.persistence` is on. Kubernetes keeps `data-<cr>-dragonfly-0` by default. Delete it yourself; a new `TeamCoordinator` with the same name would reuse it, at its old size.
+- **A Secret you supplied** through `spec.auth.secretRef`.
 
 ## Scope
 

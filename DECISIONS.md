@@ -491,3 +491,28 @@ Format per entry:
 **Why:** A default `helm install` must pull a real image; the e2e delete check must prove something.
 **Alternatives:** A release.yml check that the tag equals `appVersion` - deferred, one more moving part before the first operator release.
 **Links:** ADR-0012; docs/specs/operator.md; PRs #18, #19.
+
+## 2026-12-24 — Intent eviction, bounded shutdown, SSE resume (#32, #33, #36)
+**Decision:** (1) `ListIntents` removes an expired actor id through a Lua script that checks both of the actor's record keys again, and reports expiry only for ids it removed. A failed or corrupt read is an error, never an expiry. Registering a predicted footprint again replaces the whole record, actual footprint included. (2) `AsyncEmitter.Close` has one 5s limit for the whole flush and counts every abandoned event as dropped; `Publisher.Close` waits at most 1s for the NATS client. (3) Each SSE message has the id `<stream creation time>-<stream sequence>`, and `Last-Event-ID` selects the events that follow it.
+**Why:** A touch that landed between the read and the removal lost its place in the registry. Close waited up to 5s per queued event, so a hung NATS could outlast Kubernetes' 30s grace period. Every browser reconnect showed the whole buffer again.
+**Alternatives:** `WATCH`/`MULTI` for the eviction — rejected, it needs a retry loop where the script needs none. A configurable flush limit — rejected, nobody needs to tune it. An id epoch per `event-web` process — rejected, a restart would replay everything; the stream's creation time changes only when the sequence restarts.
+**Links:** ADR-0002, ADR-0009; issues #32, #33, #36; docs/specs/observability.md.
+
+## 2026-12-24 — Operator and chart: Secret rights, names, secretRef, image default (#30, #31, #34, #35)
+**Decision:** (1) The operator's ClusterRole allows only get, list, watch and create on Secrets. (2) The apiserver rejects a `TeamCoordinator` name that does not start with a letter, has characters other than lowercase letters, digits and `-`, or is longer than 42 characters: `<cr>-dragonfly-<10-digit hash>` is a pod label and must fit 63. (3) A CR with a `secretRef` is requeued every minute, so a rotated Secret rolls the pods and a created one unblocks the unit within that time. This replaces the manual `rollout restart` in the 2026-11-05 PR-1 entry. A Warning Event is sent once per state, not once per retry. (4) The concord chart's `appVersion` is `0.2.0`, like the operator chart's: v0.1.0 never shipped an image.
+**Why:** The operator never modifies a Secret, so it should not be able to. A bad name was accepted and then failed forever. A default `helm install` must point at an image that a release publishes.
+**Alternatives:** Watching `secretRef` Secrets — rejected, it would widen the Secret cache past the Secrets the operator generated.
+**Links:** ADR-0011, ADR-0012; issues #30, #31, #34, #35; docs/specs/operator.md.
+
+## 2026-12-24 — Toolchain, CI and release gate (#27, #28, #29)
+**Decision:** (1) `go.mod` declares the Go version (1.26.12) and the workflows read it from there; CI checks that the Dockerfile matches. (2) The codegen tools, helm-unittest and govulncheck are pinned, CI module downloads retry, and Dependabot opens weekly grouped updates. (3) CI fails on a known vulnerability that our code can reach. (4) `release.yml` calls all of `ci.yml` on the tagged commit and requires the tag to be `v` + the `appVersion` of both charts, before anything is published. This builds the check deferred in the 2026-11-05 PR-2 entry. (5) The test Dragonfly runs with two threads.
+**Why:** Go 1.26.5 had reachable vulnerabilities. A tag could publish from a commit that failed its tests, or under a version that no chart points at. Dragonfly's default of one thread per core ran out of memory when packages were tested in parallel on a machine with many cores.
+**Cost:** A newly published vulnerability turns CI red with no code change, even when no fix exists yet.
+**Links:** issues #27, #28, #29; `.github/workflows/`; `scripts/check-release-tag.sh`; `test/dragonfly.go`.
+
+## 2026-12-24 — Hook client: attribution, delegation prompt, time limits, visible warnings (#21–#26)
+**Decision:** (1) `ReconcileFileChange` takes `prior_hashes` and `allow_unread`: a read-hash advances only if the actor was current on the file just before the command. (2) The sweep also reconciles files the command created in new directories, files it deleted, and writes of a command that exits non-zero (`PostToolUseFailure`). There is one snapshot per tool call. (3) Path keys fold case before the repo root is stripped. (4) All RPCs of one hook process share 2s, each git call gets 5s, and the sample hooks time out at 15s. (5) Every pre-edit check that fails open also prints a `systemMessage`, which the session shows. (6) `PreToolUse` on `Agent` keeps the delegation prompt and `SubagentStart` takes it, so predicted footprints are registered in real sessions.
+**Why:** A formatter run after a human's edit could hide that edit from the version check. The actor was blocked on its own shell writes. A hung daemon stalled every edit. Claude Code hides the stderr of a hook that exits 0, and `SubagentStart` carries no prompt.
+**Alternatives:** `git cat-file --batch --filters` to get a clean file's on-disk form — rejected, it reports unfiltered sizes, so its output cannot be split reliably; the client compares the LF and CRLF forms instead. Injecting context at `SubagentStart` — now possible, not built.
+**Upgrade:** Update the client and the daemon together, and copy the sample hook settings again.
+**Links:** ADR-0005, ADR-0008, ADR-0011 (amendments); issues #21–#26; docs/hooks/settings.sample.json.

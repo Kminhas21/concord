@@ -1,0 +1,31 @@
+# Weekly, one grouped PR per ecosystem. A golang image bump fails CI until the
+# go.mod version is raised to match (the Dockerfile check in ci.yml).
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # v7+ needs golangci-lint v2, which cannot read our v1 .golangci.yml.
+      - dependency-name: golangci/golangci-lint-action
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: docker
+    directory: /deploy/docker
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]

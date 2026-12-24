@@ -7,16 +7,22 @@ package operator_test
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Kminhas21/concord/api/v1alpha1"
 	"github.com/Kminhas21/concord/internal/operator/testenv"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -109,6 +115,53 @@ func TestTeamCoordinatorAPI(t *testing.T) {
 		err := c.Update(ctx, tc)
 		if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "dataStore.persistence/storage are immutable") {
 			t.Fatalf("want immutability rejection, got %v", err)
+		}
+	})
+}
+
+func TestTeamCoordinatorNames(t *testing.T) {
+	cfg, c := testenv.Start(t)
+	startManager(t, asOperator(t, cfg, c))
+	ctx := context.Background()
+	longest := strings.Repeat("a", 42)
+
+	for what, name := range map[string]string{
+		"digit-leading": "1team",
+		"dotted":        "team.a",
+		"too long":      longest + "a",
+	} {
+		t.Run(what+" name rejected", func(t *testing.T) {
+			err := c.Create(ctx, newTC(name))
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "metadata.name must start with a letter, contain only lowercase letters, digits and '-', and be at most 42 characters") {
+				t.Fatalf("name %q: want Invalid with a clear message, got %v", name, err)
+			}
+		})
+	}
+
+	t.Run("longest accepted name reconciles every child", func(t *testing.T) {
+		if err := c.Create(ctx, newTC(longest)); err != nil {
+			t.Fatal(err)
+		}
+		for _, child := range []struct {
+			obj    client.Object
+			suffix string
+		}{
+			{&appsv1.StatefulSet{}, "-dragonfly"}, {&corev1.Service{}, "-dragonfly"}, {&networkingv1.NetworkPolicy{}, "-dragonfly"},
+			{&appsv1.Deployment{}, "-concord"}, {&corev1.Service{}, "-concord"}, {&corev1.Secret{}, "-token"},
+		} {
+			eventually(t, fmt.Sprintf("%T %s", child.obj, child.suffix), func() bool {
+				return c.Get(ctx, client.ObjectKey{Namespace: "default", Name: longest + child.suffix}, child.obj) == nil
+			})
+		}
+		// envtest runs no StatefulSet controller, so check the label it would put on
+		// the pod: "<statefulset>-<hash>", the hash being a uint32 in decimal. One
+		// more character must not fit, or 42 is not the true maximum.
+		label := longest + "-dragonfly-" + strings.Repeat("9", len(fmt.Sprint(uint32(math.MaxUint32))))
+		if errs := validation.IsValidLabelValue(label); len(errs) != 0 {
+			t.Errorf("controller-revision-hash %q: %v", label, errs)
+		}
+		if errs := validation.IsValidLabelValue("a" + label); len(errs) == 0 {
+			t.Error("a longer name would fit too; raise the limit")
 		}
 	})
 }

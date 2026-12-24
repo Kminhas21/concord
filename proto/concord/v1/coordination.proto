@@ -19,7 +19,8 @@ service CoordinationService {
 
   // ReconcileFileChange advances the calling actor's own read-hash after that
   // actor rewrote a path out of band (e.g. a shell command), so the actor is
-  // not falsely blocked on its own change. Other actors are unaffected.
+  // not falsely blocked on its own change. An actor that was already stale on
+  // the path stays stale (see prior_hashes). Other actors are unaffected.
   rpc ReconcileFileChange(ReconcileFileChangeRequest) returns (ReconcileFileChangeResponse);
 
   // RegisterPredicted records an actor's predicted footprint once at subagent
@@ -69,7 +70,20 @@ message CheckEditResponse {
 message ReconcileFileChangeRequest {
   string actor_id = 1;
   string path = 2;
+  // new_hash is the content the actor's command left on disk. Empty means the
+  // command deleted the file.
   string new_hash = 3;
+  // prior_hashes are the hashes the file may have had immediately before the
+  // command (more than one when line-ending conversion makes the on-disk form
+  // ambiguous; empty string for a file that did not exist). The read-hash
+  // advances only if the actor's recorded one is among them, i.e. the actor was
+  // current. Leaving this unset advances unconditionally: that is the behavior
+  // of clients that predate the field, and it can hide a foreign change.
+  repeated string prior_hashes = 4;
+  // allow_unread also advances an actor that has no recorded read of the path.
+  // Set it only when the file was absent or git-clean before the command.
+  // Ignored when prior_hashes is unset.
+  bool allow_unread = 5;
 }
 
 message ReconcileFileChangeResponse {}

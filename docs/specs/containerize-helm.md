@@ -1,6 +1,6 @@
 # SPEC: concord containerize + Helm (piece #2 of the platform flagship)
 
-**Status:** ready-for-agent. Second piece of the "local → platform" flagship. Packages the coordination unit as a container image and a Helm chart — the building block the `TeamCoordinator` operator (piece #4) will later template. Local-mode-testable with kind + kubeconform + helm; no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0004 (Dragonfly = shape, not scale), and **reverses ADR-0007 for hosted mode only** (new ADR, below).
+**Status:** shipped (PRs #14, #15). Where this spec and the chart differ, the chart is right: team mode (`team-mode.md`) later added token auth, a NetworkPolicy and HTTP probes. Second piece of the "local → platform" flagship. Packages the coordination unit as a container image and a Helm chart — the building block the `TeamCoordinator` operator (piece #4) mirrors with typed builders (ADR-0012). Local-mode-testable with kind + kubeconform + helm; no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0004 (Dragonfly = shape, not scale), and **reverses ADR-0007 for hosted mode only** (new ADR, below).
 
 ## Problem Statement
 
@@ -10,7 +10,7 @@ concord ships today as local binaries (a daemon + hook client) and a docker-comp
 
 Produce two artifacts and a grounded test gate:
 
-1. **A canonical container image.** Promote the existing multi-stage distroless build into a first-class `deploy/docker/Dockerfile` that produces one image carrying both binaries (`/concord` default entrypoint, `/event-web` override). It is built (no push) on every PR, and published multi-arch (amd64+arm64) to **GHCR** on version tags via GoReleaser.
+1. **A canonical container image.** Promote the existing multi-stage distroless build into a first-class `deploy/docker/Dockerfile` that produces one image carrying both binaries (`/concord` default entrypoint, `/event-web` override). It is built (no push) on every PR, and published multi-arch (amd64+arm64) to **GHCR** on version tags by the release workflow's `image` job.
 
 2. **A Helm chart — `deploy/helm/concord/`** — deploying one **coordination unit**: a stateless `concord` Deployment behind a ClusterIP Service, and a single-instance Dragonfly StatefulSet behind a headless Service, wired together through config. Hand-written and minimal, with a tight `values.yaml` surface and the standard `app.kubernetes.io/*` labels. This is the exact unit the operator will later stamp out per team.
 
@@ -56,7 +56,7 @@ Crucially, this piece **only packages** — it changes no coordination logic. Th
 
 **Canonical image.** Move the container build to `deploy/docker/Dockerfile` (out of the observability corner) as the one canonical multi-stage build: a Go build stage producing static `CGO_ENABLED=0` binaries, and a distroless `nonroot` final stage carrying `/concord` (default entrypoint) and `/event-web`. Digest-pinned bases, as today. The observability compose and the Helm chart both reference this one image. The old `deploy/observability/Dockerfile` is replaced by/redirected to it (compose `build.dockerfile` updated).
 
-**Registry + publish.** The image publishes to **GHCR** (`ghcr.io/kminhas21/concord`). GoReleaser is extended with its docker (buildx) support to build+push a **multi-arch (amd64+arm64)** image on `v*` tags, alongside the binaries it already ships; the release workflow already has `contents: write` and gains `packages: write`. On PRs, a CI job **builds** the image (buildx, single-arch is fine) **without pushing** to catch build breaks. Local development and the kind e2e use `kind load docker-image` with a fixed local tag (`ghcr.io/kminhas21/concord:dev`) — no registry involved.
+**Registry + publish.** The image publishes to **GHCR** (`ghcr.io/kminhas21/concord`). The release workflow's `image` job builds and pushes a **multi-arch (amd64+arm64)** image with buildx on `v*` tags. GoReleaser ships only the binaries: its docker support needs a copy-only Dockerfile, a second one to maintain (DECISIONS, 2026-10-01) (v0.1.0 predates this and has no image; v0.2.0 is the first release that ships one, and the chart's `appVersion`); only that job has `packages: write`. On PRs, a CI job **builds** the image (buildx, single-arch is fine) **without pushing** to catch build breaks. Local development and the kind e2e use `kind load docker-image` with a fixed local tag (`ghcr.io/kminhas21/concord:dev`) — no registry involved.
 
 **Helm chart — `deploy/helm/concord/`.** Hand-written (not `helm create`), chart `apiVersion: v2`. It renders, for one coordination unit:
 
@@ -87,7 +87,7 @@ concord:
   resources: {}
 dragonfly:
   image: docker.dragonflydb.io/dragonflydb/dragonfly
-  tag: latest        # pinned by digest in practice
+  tag: v2.1.0        # first `latest`; pinned with the operator
   port: 6379
   persistence:
     enabled: false
@@ -126,6 +126,6 @@ dragonfly:
 
 - This is the natural second piece: it is the smallest deployable increment, fully testable locally with kind (no cloud, no spend), and it produces the exact artifact every later piece builds on — the operator templates this chart, EKS runs this image, Argo CD deploys this chart.
 - The new ADR (next number: **0010**) records the ADR-0007 reversal; it should be written during implementation, before the chart's networked Deployment lands, so the decision precedes the code that embodies it.
-- Build order within the piece (for the implementation plan): (2a) canonical `deploy/docker/Dockerfile` + GHCR publish (GoReleaser) + PR build job + ADR-0010; then (2b) the `deploy/helm/concord/` chart + `helm lint`/`kubeconform`/`helm-unittest` + `make chart-test` kind e2e.
+- Build order within the piece (for the implementation plan): (2a) canonical `deploy/docker/Dockerfile` + GHCR publish (release workflow, buildx) + PR build job + ADR-0010; then (2b) the `deploy/helm/concord/` chart + `helm lint`/`kubeconform`/`helm-unittest` + `make chart-test` kind e2e.
 - The chart's `values.yaml` surface is deliberately the knob set the `TeamCoordinator` CRD will expose per team, so the operator piece becomes "translate a CR into these values," not a redesign.
 - Helm 4 and kind are the local toolchain; kubeconform validates against upstream K8s schemas. Nothing here requires a cloud account.

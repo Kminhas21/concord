@@ -1,8 +1,9 @@
 # concord platform — architecture overview (whiteboard / interview brief)
 
 The one-page mental model for the "local → platform" flagship. The detailed,
-build-from spec is produced separately (via `/to-spec`); this is the artifact to
-study and whiteboard from.
+build-from spec is [platform.md](platform.md); this is the artifact to
+study and whiteboard from. It shows the target: pieces 1–4 of the build sequence
+have shipped, pieces 5–7 have not.
 
 ## The 60-second pitch
 
@@ -43,7 +44,7 @@ flowchart TB
 
     prom["Prometheus"] --> graf["Grafana"]
     nats["NATS JetStream"] --> ew["event-web (SSE)"]
-    cA -. ServiceMonitor .-> prom
+    cA -. "/metrics (ServiceMonitor: later piece)" .-> prom
     cA -. events .-> nats
     op ==>|reconciles per-team stack| teamA
     op ==>|reconciles per-team stack| teamB
@@ -59,8 +60,8 @@ flowchart TB
 
 ## Components (what each does)
 
-- **concord daemon** — the coordination service (version check + intent registry). Unchanged logic; team mode adds tenant scoping, auth, and health/readiness probes.
-- **`TeamCoordinator` operator** — watches `TeamCoordinator` CRs; reconciles a per-team Deployment (concord ×N) + Dragonfly StatefulSet + Service + NetworkPolicy + ServiceMonitor + Secret; writes status/conditions; handles drift + deletion (finalizer). *This is the controller-runtime centerpiece.*
+- **concord daemon** — the coordination service (version check + intent registry). Unchanged logic; team mode adds team-token auth and health/readiness probes; tenant isolation is one coordination unit per team.
+- **`TeamCoordinator` operator** — watches `TeamCoordinator` CRs; reconciles a per-team Deployment (concord ×N) + Dragonfly StatefulSet + Services + NetworkPolicy + token Secret; writes status/conditions; corrects drift. Deletion is owner-reference garbage collection, no finalizer (ADR-0012); a PersistentVolumeClaim, if persistence is on, is kept. The ServiceMonitor is deferred to pieces 6–7. *This is the controller-runtime centerpiece.*
 - **Data** — self-hosted Dragonfly StatefulSet per team (concord uses only basic Redis ops, so ElastiCache/Valkey is a drop-in managed alternative — documented, not default).
 - **Ingress** — internal ClusterIP Service for in-cluster CI; opt-in external path via one shared ALB with host-based routing per team (ACM TLS, Route53 DNS).
 - **Auth** — operator-issued per-team bearer token (K8s Secret); OIDC-at-ALB is the external hardening path.
@@ -71,10 +72,10 @@ flowchart TB
 
 ## Build sequence (each its own spec + PR)
 
-1. **Observability** (specced ✅) — local, immediately useful.
-2. **Containerize + Helm** — image → registry; chart for one concord+data.
-3. **Team-mode app changes** — tenant scoping, auth, probes.
-4. **The operator** — `TeamCoordinator` + controller-runtime, on minikube.
+1. **Observability** (shipped ✅) — local, immediately useful.
+2. **Containerize + Helm** (shipped ✅) — image → registry; chart for one concord+data.
+3. **Team-mode app changes** (shipped ✅) — auth, probes, Dragonfly NetworkPolicy.
+4. **The operator** (shipped ✅) — `TeamCoordinator` + controller-runtime, on kind.
 5. **IaC + EKS** — Terraform stands up AWS; deploy the operator.
 6. **GitOps** — Argo CD, teams-as-code.
 7. **Resilience** — k6 + Toxiproxy.
@@ -91,4 +92,4 @@ flowchart TB
 
 ## Non-negotiables carried from the core (don't break these)
 
-Solo/local mode stays a single local binary. The coordination guarantees and the two-layer separation (ADR-0001) are unchanged — team mode scales the *blast radius* of the same guarantee, it does not alter the logic. Reversing ADR-0007's "one daemon per machine, never networked" for team mode is a deliberate, documented decision (a new ADR records it).
+Solo/local mode stays a single local binary. The coordination guarantees and the two-layer separation (ADR-0001) are unchanged — team mode scales the *blast radius* of the same guarantee, it does not alter the logic. Reversing ADR-0007's "one daemon per machine, never networked" for team mode is a deliberate, documented decision (ADR-0010).

@@ -1,5 +1,5 @@
-# GoReleaser config (v2). Cross-compiles the two concord binaries and publishes
-# a GitHub Release on a git tag. Validate locally with `goreleaser check` and a
+# GoReleaser config (v2). Cross-compiles the concord binaries and publishes a
+# GitHub Release on a git tag; release.yml publishes the images. Validate locally with `goreleaser check` and a
 # dry run with `goreleaser build --snapshot --clean`.
 version: 2
 

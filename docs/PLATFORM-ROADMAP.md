@@ -34,19 +34,7 @@ Each piece is one turn of the same crank. Do them in order; don't skip the gate.
 
 ## Remaining pieces — scope seeds (for the next grilling)
 
-Each is a starting frontier, not a finished design — grill it properly when you get there.
-
-### #3 — Team-mode app changes
-The app-level changes hosted mode needs, deferred out of pieces #1/#2:
-- **Tenant scoping** — how one concord process (or one unit per team) namespaces coordination state so teams don't collide. Likely per-team unit (a Dragonfly per team, already the chart's shape) vs a key-prefix scheme in a shared store — a real decision to grill.
-- **Auth** — operator-issued per-team bearer token (K8s Secret), checked by concord on the RPC. A Connect interceptor is the natural seam.
-- **HTTP health/readiness** — a real `/healthz` (process up) + `/readyz` (Dragonfly reachable) on the daemon, replacing the chart's TCP probes (ticket boundary noted in piece #2).
-- Grounded gate: extend `make chart-test` (auth rejects a bad token, readiness reflects Dragonfly) on kind.
-
-### #4 — The operator (the controller-runtime centerpiece)
-- **`TeamCoordinator` CRD** — `spec: {repo, replicas, intentTTL, dataStore, ingress, auth}`, `status: {conditions, endpoint}` (prototype in `platform.md`).
-- **Reconcile** — a CR → the piece-#2 Helm chart's object set (Deployment + Dragonfly StatefulSet + Services + Secret + probes), drift correction, finalizer-driven deletion, status/conditions. The values surface from piece #2 is deliberately the knob set the CR drives — so this is "translate a CR into those values," not a redesign.
-- Grounded gate: **envtest** (real kube-apiserver+etcd, no cluster) for the reconcile loop; **kind** for end-to-end (apply a CR → a working unit).
+Each is a starting frontier, not a finished design — grill it properly when you get there. Pieces #1 to #4 have shipped; their specs are linked in the table above.
 
 ### #5 — IaC + EKS
 - **Terraform** provisions EKS + VPC + EC2 node group + IAM/IRSA + ECR + Route53/ACM and bootstraps Argo CD; fully `terraform destroy`-able.
@@ -62,9 +50,9 @@ The app-level changes hosted mode needs, deferred out of pieces #1/#2:
 
 ## Grounded-testing tools (add just-in-time, per piece)
 
-Already set up: **Go + testcontainers** (real Dragonfly/NATS), **Docker + docker-compose**, **kind + helm + kubeconform + kubectl** (piece #2), **context7 MCP** (up-to-date library docs — controller-runtime, client-go, Terraform provider, Argo CD, NATS), **Playwright MCP** (UIs). Add when the piece needs it, not upfront:
+Already set up: **Go + testcontainers** (real Dragonfly/NATS), **Docker + docker-compose**, **kind + helm + kubeconform + helm-unittest + kubectl** (piece #2), **`setup-envtest`** (piece #4: a real apiserver + etcd), **context7 MCP** (up-to-date library docs — controller-runtime, client-go, Terraform provider, Argo CD, NATS), **Playwright MCP** (UIs). Add when the piece needs it, not upfront:
 
-- **#3/#4:** `setup-envtest` (controller-runtime's real apiserver+etcd), `helm-unittest`; optionally a **Kubernetes MCP** to read cluster state structurally.
+- **Any cluster piece:** optionally a **Kubernetes MCP** to read cluster state structurally.
 - **#5:** `terraform` + `tflint`/`checkov`/`trivy`, **LocalStack** (+ its MCP), the **HashiCorp Terraform MCP** (schema/registry grounding) and **AWS MCP servers** (`aws-api`, `aws-documentation`, `eks`, `cost-analysis` — the cost one avoids surprise EKS bills).
 - **#6:** `argocd` CLI, `helm/kind-action` for opt-in CI.
 - **#7:** `k6`, `toxiproxy`.
@@ -75,9 +63,9 @@ MCPs add context cost — add each only when its piece needs it, and prefer the 
 
 - **Specs:** `docs/specs/<piece>.md` (source of truth per piece).
 - **Tickets:** `.scratch/<piece>/issues/NN-*.md` (local, gitignored; TDD slices + verification gates).
-- **Decisions:** `DECISIONS.md` (dated, append-only); **ADRs:** `docs/adr/NNNN-*.md` (hard, surprising, real-trade-off decisions — next number after 0010).
+- **Decisions:** `DECISIONS.md` (dated, append-only); **ADRs:** `docs/adr/NNNN-*.md` (hard, surprising, real-trade-off decisions — next number: 0013).
 - **Glossary:** `CONTEXT.md` (use the exact vocabulary; update it when the domain model changes).
-- **Acceptance gates:** `make` targets + `scripts/` (obs-smoke, chart-test, …); CI in `.github/workflows/`.
+- **Acceptance gates:** `make` targets + `scripts/` (obs-smoke, chart-test, operator-test, …); CI in `.github/workflows/`.
 
 ## Non-negotiables carried through every piece
 
