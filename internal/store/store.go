@@ -47,8 +47,7 @@ type StoreOption func(*RedisStore)
 // path. The callback runs SYNCHRONOUSLY inside ListIntents — i.e. on the
 // QueryIntent RPC path and the metrics-scrape path — so it MUST NOT block: it
 // would otherwise put telemetry on the coordination latency path, which ADR-0009
-// forbids. A rare concurrent double-eviction may invoke it twice for one record
-// (acceptable for an advisory-layer signal — ADR-0009).
+// forbids.
 func WithExpiryObserver(f func(actorID string)) StoreOption {
 	return func(s *RedisStore) { s.onExpire = f }
 }
@@ -191,20 +190,44 @@ func (s *RedisStore) ListIntents(ctx context.Context) ([]IntentRecord, error) {
 			// Both keys have expired; evict the stale id from the active set so it
 			// does not accumulate and get re-scanned on every query. Self-healing
 			// on the read path, in the spirit of the no-reaper design (ADR-0002):
-			// Redis expiry clears the records, this clears the index. A touch that
-			// races the eviction simply re-adds the id (every write SADDs it).
+			// Redis expiry clears the records, this clears the index.
 			expired = append(expired, id)
 			continue
 		}
 		out = append(out, rec)
 	}
 	if len(expired) > 0 {
-		s.client.SRem(ctx, intentSetKey, expired)
+		evicted, err := s.evictExpired(ctx, expired)
+		if err != nil {
+			return nil, err
+		}
 		if s.onExpire != nil {
-			for _, id := range expired {
+			for _, id := range evicted {
 				s.onExpire(id)
 			}
 		}
 	}
 	return out, nil
+}
+
+// evictScript drops ids from the active set (KEYS[1]) and returns those it
+// removed. It re-checks both of an id's record keys inside the script because a
+// write may have landed since the caller read them as expired.
+var evictScript = redis.NewScript(`
+local evicted = {}
+for i, id in ipairs(ARGV) do
+	if redis.call('EXISTS', KEYS[2*i], KEYS[2*i+1]) == 0 and redis.call('SREM', KEYS[1], id) == 1 then
+		evicted[#evicted+1] = id
+	end
+end
+return evicted`)
+
+func (s *RedisStore) evictExpired(ctx context.Context, ids []string) ([]string, error) {
+	keys := []string{intentSetKey}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		keys = append(keys, intentKey(id), actualKey(id))
+		args[i] = id
+	}
+	return evictScript.Run(ctx, s.client, keys, args...).StringSlice()
 }
