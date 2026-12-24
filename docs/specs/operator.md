@@ -1,6 +1,6 @@
 # SPEC: the concord operator (piece #4 of the platform flagship)
 
-**Status:** ready-for-agent. Fourth piece of the "local → platform" flagship. Adds a namespaced `TeamCoordinator` custom resource and a controller-runtime operator that reconciles each one into a running **coordination unit** — the same object set the piece-#2/#3 chart renders. Tracks issue #10. Local-testable (envtest + kind); no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001/0002 (logic unchanged), ADR-0009 (observability best-effort), ADR-0010 (one unit per team), ADR-0011 (team-token auth). Records **ADR-0012** (the operator).
+**Status:** shipped (PRs #18, #19). Fourth piece of the "local → platform" flagship. Adds a namespaced `TeamCoordinator` custom resource and a controller-runtime operator that reconciles each one into a running **coordination unit** — the same object set the piece-#2/#3 chart renders. Tracks issue #10. Local-testable (envtest + kind); no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001/0002 (logic unchanged), ADR-0009 (observability best-effort), ADR-0010 (one unit per team), ADR-0011 (team-token auth). Records **ADR-0012** (the operator).
 
 ## Problem Statement
 
@@ -17,7 +17,7 @@ For each `TeamCoordinator`, the operator **server-side applies** typed objects i
 - `<cr>-dragonfly` NetworkPolicy (Dragonfly ingress only from this unit's concord pods) — always on
 - `<cr>-token` Secret — generated once (32 random bytes) unless `spec.auth.secretRef` names an existing one
 
-It reports `Ready`/`Progressing` conditions, the in-cluster endpoint, and ready replicas in `status`. Deleting the CR deletes the stack through Kubernetes garbage collection — **no finalizer**, because the unit owns nothing outside its namespace yet.
+It reports `Ready`/`Progressing` conditions, the in-cluster endpoint, and ready replicas in `status`. Deleting the CR deletes the stack through Kubernetes garbage collection — **no finalizer**, because the unit owns nothing outside its namespace yet. A PersistentVolumeClaim, if persistence is on, is kept (see Deletion).
 
 No coordination logic changes. The chart remains the install path for clusters without the operator; a parity test keeps the two from drifting.
 
@@ -85,7 +85,7 @@ Printer columns: Ready, Replicas, Endpoint, Age. Validation via kubebuilder mark
 
 **Cache and RBAC.** Manager cache filters `Secret` by label `app.kubernetes.io/managed-by=concord-operator`. ClusterRole (from controller-gen markers): get/list/watch/create/update/patch on `teamcoordinators`, `teamcoordinators/status`, deployments, statefulsets, services, networkpolicies; get/list/watch/create only on secrets (created once, never modified); create/patch on events. No delete (GC handles it).
 
-**Deletion.** ownerReferences + Kubernetes GC; no finalizer. ADR-0012 records that a finalizer is added only when an out-of-namespace resource exists (ALB/DNS in piece #5).
+**Deletion.** ownerReferences + Kubernetes GC; no finalizer. The StatefulSet sets no PersistentVolumeClaim retention policy, so Kubernetes keeps `data-<cr>-dragonfly-0` when persistence is on; delete it by hand. A `secretRef` Secret is the user's and also stays. ADR-0012 records that a finalizer is added only when an out-of-namespace resource exists (ALB/DNS in piece #5).
 
 **Chart changes.** The concord chart's Dragonfly `tag` default moves from `latest` to the same pinned version as the operator (parity). No other chart changes.
 

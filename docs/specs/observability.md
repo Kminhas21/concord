@@ -1,6 +1,6 @@
 # SPEC: concord observability (piece #1 of the platform flagship)
 
-**Status:** ready-for-agent. First piece of the "local → platform" flagship; ships in solo/local mode, no cloud or Kubernetes required. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two independent layers), ADR-0002 (no reaper/TTL on correctness), ADR-0007 (daemon shape).
+**Status:** shipped (PRs #5, #6). First piece of the "local → platform" flagship; ships in solo/local mode, no cloud or Kubernetes required. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two independent layers), ADR-0002 (no reaper/TTL on correctness), ADR-0007 (daemon shape).
 
 ## Problem Statement
 
@@ -84,7 +84,7 @@ Crucially, observability never degrades coordination: event emission is asynchro
 
 **Local topology — one compose file.** `docker compose up` starts: concord (daemon), Dragonfly, NATS (JetStream enabled), Prometheus, Grafana, and `event-web`. Grafana dashboards, the Grafana datasource, and the Prometheus scrape config are provisioned from files committed in the repo (dashboards-as-code). No manual clicking to reach a working dashboard.
 
-**Configuration.** New settings follow the existing `CONCORD_*` env-var convention (e.g. a NATS URL, a metrics listen address, an events-enabled toggle). Absent/empty telemetry config degrades to "coordination only" with emission disabled.
+**Configuration.** New settings follow the existing `CONCORD_*` env-var convention (`CONCORD_NATS_URL`, `CONCORD_METRICS_ADDR`; there is no separate events toggle). Absent/empty telemetry config degrades to "coordination only" with emission disabled.
 
 **Layer separation preserved (ADR-0001).** Observability is a cross-cutting concern layered onto both the version check and the intent registry; it never lets one layer block or deny on behalf of the other. It only observes.
 
@@ -114,6 +114,6 @@ Crucially, observability never degrades coordination: event emission is asynchro
 ## Further Notes
 
 - This is the natural first flagship piece because it is immediately useful (you can finally *see* concord work), it is pure platform-eng skill (OpenTelemetry, Prometheus, Grafana, NATS JetStream, SSE), it runs entirely in local mode, and it makes every later piece debuggable.
-- An ADR (next number: 0009) should be recorded during implementation capturing the observability architecture and, in particular, the "telemetry is strictly best-effort, never on the correctness/latency path" decision — it is a real, surprising trade worth documenting.
+- ADR-0009 records the observability architecture and, in particular, the "telemetry is strictly best-effort, never on the correctness/latency path" decision.
 - The event model here is designed to carry forward unchanged into team/hosted mode: the same domain events, published to the same kind of stream, are what a future multi-tenant dashboard and Grafana would consume — so this piece is also the foundation of the platform observability story, not a throwaway.
 - Build order within the piece (for the implementation plan): (1a) OTel metrics + `/metrics` + Prometheus + Grafana dashboard-as-code + compose; then (1b) the `Emitter` seam + domain events + NATS JetStream + `event-web` + the live SSE table.

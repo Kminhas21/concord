@@ -1,6 +1,6 @@
 # SPEC: concord team-mode app changes (piece #3 of the platform flagship)
 
-**Status:** ready-for-agent. Third piece of the "local → platform" flagship. Adds the app-level changes hosted mode needs — per-team bearer-token auth, HTTP health/readiness endpoints, and Dragonfly network isolation in the chart — so a coordination unit can be safely shared by a team. Tracks issue #9. Local-mode-testable (testcontainers + kind); no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0009 (observability best-effort), ADR-0010 (networked unit, hosted mode only). Records **ADR-0011** (team-token auth).
+**Status:** shipped (PRs #16, #17). Since then, the hook client's fail-open warning also reaches the session, not only stderr (ADR-0011 amendment). Third piece of the "local → platform" flagship. Adds the app-level changes hosted mode needs — per-team bearer-token auth, HTTP health/readiness endpoints, and Dragonfly network isolation in the chart — so a coordination unit can be safely shared by a team. Tracks issue #9. Local-mode-testable (testcontainers + kind); no cloud. Terms are defined in `CONTEXT.md`; respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0009 (observability best-effort), ADR-0010 (networked unit, hosted mode only). Records **ADR-0011** (team-token auth).
 
 ## Problem Statement
 

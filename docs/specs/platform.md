@@ -1,6 +1,6 @@
 # SPEC: concord team/hosted platform (architecture)
 
-**Status:** ready-for-agent (architecture spec — decomposes into per-piece specs). The high-level mental model and diagram live in `docs/specs/platform-architecture-overview.md`; this is the build-from architecture spec. Terms are defined in `CONTEXT.md`. Respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0006 (no embeddings); **deliberately reverses ADR-0007** ("one daemon per machine, never networked") for team mode — a new ADR records that.
+**Status:** in progress (architecture spec — decomposes into per-piece specs). Pieces 1–4 have shipped; 5–7 are not specced yet. The high-level mental model and diagram live in `docs/specs/platform-architecture-overview.md`; this is the build-from architecture spec. Terms are defined in `CONTEXT.md`. Respects ADR-0001 (two layers), ADR-0002 (no reaper), ADR-0006 (no embeddings); **deliberately reverses ADR-0007** ("one daemon per machine, never networked") for team mode — ADR-0010 records that.
 
 ## Problem Statement
 
@@ -68,7 +68,7 @@ spec:
   repo: "github.com/acme/monorepo"
   replicas: 2
   intentTTL: 600s
-  dataStore: { engine: dragonfly, storage: 1Gi }
+  dataStore: { persistence: true, storage: 1Gi }
   auth:     { mode: token }           # token today; mtls | oidc future
   # ingress: { external: true, host: acme.concord.example.com }  # deferred to piece #5
 status:
@@ -78,7 +78,7 @@ status:
 
 `ingress` and the per-team `ServiceMonitor` are deferred to pieces #5 and #6-7; the operator (piece #4, `docs/specs/operator.md`) ships the Deployment, Dragonfly, Services, NetworkPolicy, and token Secret. concord listens on port 8080.
 
-**Reconcile behavior.** For each `TeamCoordinator`, the operator creates/updates, in that team's namespace: a concord **Deployment** (N replicas), a **Dragonfly StatefulSet** (self-hosted per team), a **Service** (internal), a **NetworkPolicy** (namespace isolation), and a **Secret** (the per-team token); the Ingress is deferred to piece #5 and the ServiceMonitor to pieces #6-7. It corrects drift and sets status conditions; owner-reference garbage collection tears the stack down on deletion (no finalizer until an out-of-namespace resource exists, piece #5).
+**Reconcile behavior.** For each `TeamCoordinator`, the operator creates/updates, in that team's namespace: a concord **Deployment** (N replicas), a **Dragonfly StatefulSet** (self-hosted per team), a **Service** (internal), a **NetworkPolicy** (namespace isolation), and a **Secret** (the per-team token); the Ingress is deferred to piece #5 and the ServiceMonitor to pieces #6-7. It corrects drift and sets status conditions; owner-reference garbage collection tears the stack down on deletion (no finalizer until an out-of-namespace resource exists, piece #5). A PersistentVolumeClaim, if persistence is on, is kept and must be deleted by hand (ADR-0012).
 
 **Data layer.** Self-hosted Dragonfly StatefulSet per team, provisioned by the operator — uniform locally (minikube) and on EKS. Because concord uses only basic Redis operations (SET/GET/SADD/SMEMBERS/EXPIRE/pipeline — no Dragonfly-specific features), **AWS ElastiCache (Valkey/Redis) is a documented drop-in managed alternative**, not the default (managing per-team ElastiCache from the operator would require ACK/Crossplane and break local↔cloud parity).
 
@@ -94,7 +94,7 @@ status:
 
 **Resilience & performance.** k6 load-tests a team's concord (drive `CheckEdit`/`QueryIntent`, measure p99 under concurrency). Toxiproxy sits on the concord↔data link to inject latency/faults, proving graceful degradation (correctness/latency-first, best-effort telemetry) and measuring the cost — reusing the existing stress harness and observability metrics as the measurement surface.
 
-**Decomposition (each is its own `/to-spec` + PR when built).** (1) Observability — *already specced*; (2) Containerize + Helm; (3) Team-mode app changes (tenant scoping, auth, probes); (4) The operator (`TeamCoordinator` + controller-runtime, on minikube); (5) IaC + EKS (Terraform, deploy to AWS); (6) GitOps (Argo CD); (7) Resilience (k6 + Toxiproxy). Dependency-ordered.
+**Decomposition (each is its own `/to-spec` + PR when built).** (1) Observability — *shipped*; (2) Containerize + Helm — *shipped*; (3) Team-mode app changes (auth, probes, Dragonfly NetworkPolicy) — *shipped*; (4) The operator (`TeamCoordinator` + controller-runtime, on kind) — *shipped*; (5) IaC + EKS (Terraform, deploy to AWS); (6) GitOps (Argo CD); (7) Resilience (k6 + Toxiproxy). Dependency-ordered.
 
 ## Testing Decisions
 
@@ -121,7 +121,7 @@ status:
 
 ## Further Notes
 
-- **New ADRs to record during implementation:** (a) reversing ADR-0007 (networked, multi-tenant team mode) with the latency justification (in-cluster co-location; coordination gaps are seconds); (b) the operator/`TeamCoordinator` design; (c) per-team token auth (with mTLS/OIDC as documented upgrades).
-- **This is an architecture spec, not a single implementation plan.** Each of the seven pieces gets its own `/to-spec` and PR when built, in the dependency order above. Observability (piece 1) is already specced and should be built first.
+- **ADRs recorded during implementation (0010, 0012, 0011 in this order):** (a) reversing ADR-0007 (networked, multi-tenant team mode) with the latency justification (in-cluster co-location; coordination gaps are seconds); (b) the operator/`TeamCoordinator` design; (c) per-team token auth (with mTLS/OIDC as documented upgrades).
+- **This is an architecture spec, not a single implementation plan.** Each of the seven pieces gets its own `/to-spec` and PR when built, in the dependency order above. Pieces 1–4 are built; IaC + EKS (piece 5) is next.
 - **The interview narrative** (dual-mode; same guarantee at two scales; operator-provisioned per-tenant stacks; GitOps teams-as-code; best-effort observability) and the tension→answer pairs are captured in `docs/specs/platform-architecture-overview.md` — keep the two in sync.
 - **Cost control is a first-class requirement:** everything AWS is `terraform destroy`-able and intended for short-lived demo/dev use, not always-on hosting.
