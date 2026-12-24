@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"time"
-
-	"github.com/Kminhas21/concord/internal/event"
 )
 
 // heartbeatInterval is how often an idle SSE stream emits a comment ping, to
@@ -39,8 +37,9 @@ func Handler(h *Hub) http.Handler {
 	return mux
 }
 
-// serveSSE streams events to one browser: on connect it replays the buffered
-// recent events, then streams new ones until the client disconnects.
+// serveSSE streams events to one browser: the buffered recent events, then new
+// ones until the client disconnects. A reconnecting EventSource names the last
+// event it received in Last-Event-ID and gets only what follows it.
 func (h *Hub) serveSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -51,13 +50,24 @@ func (h *Hub) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	recent, ch, cancel := h.Subscribe()
+	// A missing or malformed id leaves the zero position, which precedes everything.
+	var epoch int64
+	var seq uint64
+	if _, err := fmt.Sscanf(r.Header.Get("Last-Event-ID"), "%d-%d", &epoch, &seq); err != nil {
+		epoch, seq = 0, 0
+	}
+
+	wake, cancel := h.subscribe()
 	defer cancel()
 
-	for _, e := range recent {
-		writeSSE(w, e)
+	send := func() {
+		for _, en := range h.after(epoch, seq) {
+			writeSSE(w, en)
+			epoch, seq = en.epoch, en.seq
+		}
+		flusher.Flush()
 	}
-	flusher.Flush()
+	send()
 
 	ping := time.NewTicker(heartbeatInterval)
 	defer ping.Stop()
@@ -68,12 +78,8 @@ func (h *Hub) serveSSE(w http.ResponseWriter, r *http.Request) {
 			// Fires on client disconnect and on server shutdown (the daemon
 			// cancels the base context), so the handler never lingers.
 			return
-		case e, ok := <-ch:
-			if !ok {
-				return
-			}
-			writeSSE(w, e)
-			flusher.Flush()
+		case <-wake:
+			send()
 		case <-ping.C:
 			_, _ = io.WriteString(w, ": ping\n\n")
 			flusher.Flush()
@@ -81,11 +87,11 @@ func (h *Hub) serveSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeSSE writes one event as an SSE message: `data: <json>\n\n`.
-func writeSSE(w io.Writer, e event.Event) {
-	b, err := json.Marshal(e)
+// writeSSE writes one event as an SSE message with an id and a JSON data line.
+func writeSSE(w io.Writer, en entry) {
+	b, err := json.Marshal(en.event)
 	if err != nil {
 		return
 	}
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+	_, _ = fmt.Fprintf(w, "id: %d-%d\ndata: %s\n\n", en.epoch, en.seq, b)
 }

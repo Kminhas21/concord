@@ -37,7 +37,7 @@ Layer 2. The advisory store of what each actor intends and is doing. It answers 
 _Avoid_: claim registry, lock table, work queue
 
 **Predicted footprint**:
-The intent record written once at subagent start from the delegation prompt. Requires no cooperation from the model.
+The intent record written once at subagent start from the delegation prompt. Requires no cooperation from the model. Registering again replaces the whole record, actual footprint included.
 _Avoid_: claim, reservation
 
 **Actual footprint**:

@@ -246,6 +246,8 @@ func run(ctx context.Context, ln, metricsLn net.Listener, cfg config) error {
 		}
 	}
 
+	// Every step below is bounded: RPCs 5s, event flush 5s, NATS close 1s,
+	// telemetry 5s. Keep the sum well under Kubernetes' default 30s grace period.
 	log.Println("concord: shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

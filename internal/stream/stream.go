@@ -8,6 +8,7 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -25,6 +26,9 @@ const (
 	// MaxMsgs bounds the stream so replay for late viewers stays a recent window
 	// rather than growing without limit (LimitsPolicy retention).
 	MaxMsgs = 10000
+
+	// closeTimeout bounds Publisher.Close when the NATS client is stuck.
+	closeTimeout = time.Second
 )
 
 // Publisher publishes domain events to the durable JetStream stream. It
@@ -106,7 +110,16 @@ func (p *Publisher) Publish(ctx context.Context, e event.Event) error {
 	return nil
 }
 
-// Close drains in-flight publishes and closes the NATS connection.
+// Close drains in-flight publishes and closes the NATS connection. It waits at
+// most closeTimeout: the client holds its lock while it dials or awaits a hung
+// server, and Drain needs that lock.
 func (p *Publisher) Close() error {
-	return p.nc.Drain()
+	drained := make(chan error, 1)
+	go func() { drained <- p.nc.Drain() }()
+	select {
+	case err := <-drained:
+		return err
+	case <-time.After(closeTimeout):
+		return errors.New("close nats: client did not respond")
+	}
 }
