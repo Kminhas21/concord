@@ -81,7 +81,7 @@ func IsShellTool(name string) bool { return shellTools[name] }
 func IsDelegation(name string) bool { return name == "Agent" || name == "Task" }
 
 // DelegationPrefix is the base-filename prefix under which delegation prompts
-// wait to be claimed by the subagent they start. PreToolUse knows the prompt but
+// wait for the subagent they start. PreToolUse knows the prompt but
 // not the agent id, SubagentStart the reverse; session, user prompt and agent
 // type are what both carry.
 func (i Input) DelegationPrefix() string {
@@ -187,8 +187,9 @@ type Rewrite struct {
 	// PriorHashes are the forms the file may have had just before the command;
 	// the daemon advances only an actor whose read-hash is one of them.
 	PriorHashes []string
-	// AllowUnread is set when the file was absent or git-clean before, so there
-	// was no uncommitted change for the actor to have missed.
+	// AllowUnread is set when the file was absent or git-clean before and did not
+	// receive the content of a dirty file, so as far as the hashes show there was no
+	// uncommitted change for the actor to have missed.
 	AllowUnread bool
 }
 
@@ -199,6 +200,11 @@ type Rewrite struct {
 // command left untouched (a human's out-of-band edit, say) is excluded. The
 // result is sorted for determinism.
 func ReconcileTargets(before, after map[string]string, committed map[string][]string) []Rewrite {
+	// A move or copy of a dirty file carries content the actor may not have read.
+	uncommitted := make(map[string]bool, len(before))
+	for _, h := range before {
+		uncommitted[h] = h != hashing.Hash(nil) // every empty file is alike
+	}
 	var out []Rewrite
 	for p, h := range after {
 		prior, wasDirty := before[p]
@@ -212,7 +218,7 @@ func ReconcileTargets(before, after map[string]string, committed map[string][]st
 			Path: p, NewHash: h, PriorHashes: priors,
 			// Clean before and content unchanged (a mode change): nothing was
 			// rewritten, so an actor that never read it still has not.
-			AllowUnread: (!wasDirty || prior == "") && !slices.Contains(priors, h),
+			AllowUnread: (!wasDirty || prior == "") && !slices.Contains(priors, h) && (h == "" || !uncommitted[h]),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })

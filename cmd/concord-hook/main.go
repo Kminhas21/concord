@@ -192,6 +192,8 @@ func preToolUse(ctx context.Context, in hook.Input) {
 // postToolUse records footprint and advances read-hashes. It is advisory and
 // always exits 0.
 func postToolUse(ctx context.Context, in hook.Input) {
+	// Here because it runs often: a denied delegation's prompt must not linger.
+	removeOld("concord-delegation-*", delegationMaxAge)
 	c := newClient()
 	actor := in.ActorID()
 	switch {
@@ -228,7 +230,7 @@ func subagentStart(ctx context.Context, in hook.Input) {
 	if in.AgentID == "" {
 		os.Exit(0)
 	}
-	prompt := claimDelegation(in)
+	prompt := takeDelegation(in)
 	if prompt == "" {
 		os.Exit(0)
 	}
@@ -249,7 +251,7 @@ func subagentStart(ctx context.Context, in hook.Input) {
 const delegationMaxAge = 2 * time.Minute
 
 // stashDelegation leaves an Agent call's prompt for the SubagentStart hook.
-// Names sort by time, so subagents of one type claim in delegation order.
+// Names sort by time, so subagents of one type take them in delegation order.
 func stashDelegation(in hook.Input) {
 	removeOld("concord-delegation-*", delegationMaxAge)
 	if in.ToolInput.Prompt == "" {
@@ -257,27 +259,27 @@ func stashDelegation(in hook.Input) {
 	}
 	name := fmt.Sprintf("%s%020d-%d.txt", in.DelegationPrefix(), time.Now().UnixNano(), os.Getpid())
 	path := filepath.Join(os.TempDir(), name)
-	// Renamed into place so a concurrent claim never reads half a prompt.
+	// Renamed into place so a concurrent take never reads half a prompt.
 	if os.WriteFile(path+".tmp", []byte(in.ToolInput.Prompt), 0o600) == nil {
 		_ = os.Rename(path+".tmp", path)
 	}
 }
 
-// claimDelegation takes the oldest prompt stashed for in's agent type, or "".
-func claimDelegation(in hook.Input) string {
+// takeDelegation takes the oldest prompt stashed for in's agent type, or "".
+func takeDelegation(in hook.Input) string {
 	removeOld("concord-delegation-*", delegationMaxAge)
 	files, _ := filepath.Glob(filepath.Join(os.TempDir(), in.DelegationPrefix()+"*.txt"))
 	for _, f := range files { // Glob sorts, and names sort by time
 		// Exclusive creation has one winner on every platform; removing or
 		// renaming the prompt itself can succeed twice on Windows.
-		claim, err := os.OpenFile(f+".claim", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		taken, err := os.OpenFile(f+".taken", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			continue
 		}
-		_ = claim.Close()
+		_ = taken.Close()
 		prompt, err := os.ReadFile(f)
-		_ = os.Remove(f) // before the claim, so a late claimant finds no prompt
-		_ = os.Remove(f + ".claim")
+		_ = os.Remove(f) // before the marker, so a latecomer finds no prompt
+		_ = os.Remove(f + ".taken")
 		if err == nil {
 			return string(prompt)
 		}
