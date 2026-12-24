@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/Kminhas21/concord/internal/auth"
 	"github.com/Kminhas21/concord/internal/hook"
 	"github.com/Kminhas21/concord/internal/rpcaddr"
@@ -141,12 +142,67 @@ func TestPreToolUseThroughAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code, _, stderr := runPreToolUse(t, srv.URL, "wrong", file); code != 0 || !strings.Contains(stderr, "concord: auth rejected — edits UNPROTECTED, check CONCORD_TOKEN") {
-		t.Errorf("wrong token: exit=%d stderr=%q, want 0 + UNPROTECTED warning", code, stderr)
+	code, stdout, stderr := runPreToolUse(t, srv.URL, "wrong", file)
+	wantUnprotected(t, code, stdout, stderr, "concord: auth rejected — edits UNPROTECTED, check CONCORD_TOKEN")
+
+	// A blocked stale edit speaks to the agent through stderr and exit 2 only.
+	code, stdout, stderr = runPreToolUse(t, srv.URL, "s3cret\n", file)
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "changed since you last read it") {
+		t.Errorf("right token, stale edit: exit=%d stdout=%q stderr=%q, want 2 (blocked)", code, stdout, stderr)
 	}
-	if code, _, stderr := runPreToolUse(t, srv.URL, "s3cret\n", file); code != 2 {
-		t.Errorf("right token, stale edit: exit=%d stderr=%q, want 2 (blocked)", code, stderr)
+}
+
+// wantUnprotected asserts a fail-open the user can see: the edit proceeds under
+// the normal permission flow, and stdout is one JSON object whose systemMessage
+// carries the warning (Claude Code hides the stderr of a hook that exits 0).
+func wantUnprotected(t *testing.T, code int, stdout, stderr, want string) {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Errorf("stdout %q is not one JSON object: %v (stderr %q)", stdout, err, stderr)
 	}
+	msg, _ := out["systemMessage"].(string)
+	if code != 0 || len(out) != 1 || !strings.Contains(msg, "UNPROTECTED") || !strings.Contains(msg, want) || !strings.Contains(stderr, msg) {
+		t.Errorf("exit=%d stdout=%q stderr=%q, want 0 and only a systemMessage with UNPROTECTED and %q", code, stdout, stderr, want)
+	}
+}
+
+// brokenStore answers every check the way the daemon does when Dragonfly fails.
+type brokenStore struct {
+	concordv1connect.UnimplementedCoordinationServiceHandler
+}
+
+func (brokenStore) CheckEdit(context.Context, *connect.Request[concordv1.CheckEditRequest]) (*connect.Response[concordv1.CheckEditResponse], error) {
+	return nil, connect.NewError(connect.CodeInternal, errors.New("dial tcp: connection refused"))
+}
+
+func TestFailOpenWarnsTheUser(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f.go")
+	if err := os.WriteFile(file, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(concordv1connect.NewCoordinationServiceHandler(brokenStore{}))
+	broken := httptest.NewServer(mux)
+	t.Cleanup(broken.Close)
+	gone := httptest.NewServer(nil)
+	gone.Close()
+
+	for _, tc := range []struct{ name, url, path, want string }{
+		{"daemon unreachable", gone.URL, file, "version check unavailable"},
+		{"daemon hung", hungDaemon(t), file, "version check unavailable"},
+		{"store failure", broken.URL, file, "connection refused"},
+		{"unhashable file", broken.URL, filepath.Dir(file), "cannot read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runPreToolUse(t, tc.url, "", tc.path)
+			wantUnprotected(t, code, stdout, stderr, tc.want)
+		})
+	}
+	t.Run("unreadable hook input", func(t *testing.T) {
+		code, stdout, stderr := runHook(t, "", "pre-tool-use", []byte("{"))
+		wantUnprotected(t, code, stdout, stderr, "hook input")
+	})
 }
 
 // A redirect must not carry the team token to another host (ADR-0011 hardening).

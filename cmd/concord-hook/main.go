@@ -114,6 +114,9 @@ func main() {
 	in, err := readInput()
 	if err != nil {
 		// Never block on our own parse failure.
+		if os.Args[1] == "pre-tool-use" {
+			failOpen(fmt.Sprintf("cannot read the hook input, edit UNPROTECTED: %v", err))
+		}
 		fmt.Fprintln(os.Stderr, "concord-hook: reading input:", err)
 		os.Exit(0)
 	}
@@ -132,10 +135,20 @@ func main() {
 	}
 }
 
+// failOpen lets the edit proceed unchecked, and says so. Claude Code shows a
+// systemMessage to the user but hides the stderr of a hook that exits 0. There is
+// no permissionDecision, so the normal permission flow is unchanged.
+func failOpen(warning string) {
+	warning = "concord: " + warning
+	fmt.Fprintln(os.Stderr, warning)
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"systemMessage": warning})
+	os.Exit(0)
+}
+
 // preToolUse runs the version check on edit tools, and on shell tools snapshots
 // the working tree's dirty-file hashes so the PostToolUse sweep can attribute
 // the command's own writes. It exits 2 to block a stale edit, and fails open
-// (exit 0) if the daemon is unreachable.
+// (exit 0, with a visible warning) if the check could not run.
 func preToolUse(ctx context.Context, in hook.Input) {
 	if hook.IsShellTool(in.ToolName) {
 		snapshotDirtyState(ctx, in)
@@ -147,8 +160,7 @@ func preToolUse(ctx context.Context, in hook.Input) {
 	}
 	currentHash, _, err := hashing.HashFile(raw) // hash the real file on disk
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "concord-hook: hashing", raw, ":", err)
-		os.Exit(0)
+		failOpen(fmt.Sprintf("cannot read the file, edit UNPROTECTED: %v", err))
 	}
 	key := canonical(raw)
 	ctx, cancel := context.WithTimeout(ctx, rpcBudget)
@@ -159,13 +171,11 @@ func preToolUse(ctx context.Context, in hook.Input) {
 		CurrentHash: currentHash,
 	}))
 	if connect.CodeOf(err) == connect.CodeUnauthenticated {
-		// Fail open loudly (ADR-0011): a bad credential must not block the team.
-		fmt.Fprintln(os.Stderr, "concord: auth rejected — edits UNPROTECTED, check CONCORD_TOKEN")
-		os.Exit(0)
+		// A bad credential must not block the team (ADR-0011).
+		failOpen("auth rejected — edits UNPROTECTED, check CONCORD_TOKEN")
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "concord: version check unavailable, allowing edit:", err)
-		os.Exit(0)
+		failOpen(fmt.Sprintf("version check unavailable, edit UNPROTECTED: %v", err))
 	}
 	if !resp.Msg.GetAllowed() {
 		fmt.Fprintln(os.Stderr, resp.Msg.GetMessage())
