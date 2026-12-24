@@ -61,11 +61,11 @@ jobs:
         if: runner.os == 'Linux'
         run: grep -q "golang:$(go list -m -f '{{.GoVersion}}') " deploy/docker/Dockerfile
 
-      # Codegen currency + gofmt are OS-independent — run once, on Linux.
       - name: CI script self-checks
         if: runner.os == 'Linux'
         run: bash scripts/ci-scripts-test.sh
 
+      # Codegen currency + gofmt are OS-independent — run once, on Linux.
       - name: Install codegen tools
         if: runner.os == 'Linux'
         run: bash scripts/retry.sh make setup # versions pinned in the Makefile
