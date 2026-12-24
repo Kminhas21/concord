@@ -30,3 +30,13 @@ Content delta alone still clobbered. An actor reads `foo`, a human edits it, and
 - An unset `prior_hashes` keeps the old unconditional advance, so an older hook client works against a newer daemon, with the old hole. Upgrade the client.
 
 **Remaining gap.** Another writer changing a file **while** the command runs is still attributed to the command, and an ignored file that the command makes visible to git (`git add -f`, a `.gitignore` edit) looks newly created. Content a git command leaves uncommitted without moving HEAD (`git stash pop`, `git merge --no-commit`) counts as the command's own write. Failures in the other direction only cost a re-read: a repository's first commit, a merge or rebase, and files under a checkout filter other than line-ending conversion (LFS, `ident`) are not reconciled.
+
+## Amendment (2026-12-24): the actor's own creations, deletions and failed commands
+
+Three kinds of own shell write were never reconciled and blocked the actor on its own change (issue #22):
+
+- **Files in a new directory.** `git status` collapses an untracked directory to one entry; the scan now lists every untracked file (`-uall`). `.gitignore`d files stay out. Hashing stops after two seconds per scan, so a huge untracked tree costs a re-read, not a stalled shell call.
+- **Deletions.** A file the command deleted is reconciled to the empty hash, which `CheckEdit` compares equal to "no file on disk", so the actor may recreate it. A delete by anyone else leaves the read-hash alone and still blocks.
+- **Commands that exit non-zero.** Claude Code fires `PostToolUseFailure`, not `PostToolUse`, for those; the same sweep is wired to both.
+
+The snapshot is now one temp file **per tool call**, not per actor, so overlapping commands do not overwrite each other's and one left by a denied command is never picked up (it is removed after a day). A command moved to the background is swept when the tool call returns; what it writes later is not reconciled.
