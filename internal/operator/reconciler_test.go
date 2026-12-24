@@ -8,6 +8,7 @@ package operator_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +28,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
 
 	"github.com/Kminhas21/concord/api/v1alpha1"
 	"github.com/Kminhas21/concord/internal/operator"
@@ -37,6 +40,34 @@ const (
 	testDragonflyImage = "example.com/dragonfly:test"
 	tokenHashAnno      = "concord.kminhas21.github.io/token-hash"
 )
+
+// asOperator returns cfg impersonating a user bound to the shipped ClusterRole
+// only, so the reconciler has exactly the permissions the chart grants.
+func asOperator(t *testing.T, cfg *rest.Config, c client.Client) *rest.Config {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/helm/concord-operator/templates/role.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var role rbacv1.ClusterRole
+	if err := yaml.UnmarshalStrict(raw, &role); err != nil {
+		t.Fatal(err)
+	}
+	const user = "concord-operator-test"
+	binding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: user},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: user}},
+	}
+	for _, o := range []client.Object{&role, binding} {
+		if err := c.Create(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg = rest.CopyConfig(cfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: user}
+	return cfg
+}
 
 // startManager runs the reconciler against envtest for the life of the test.
 func startManager(t *testing.T, cfg *rest.Config) {
@@ -83,8 +114,29 @@ func eventually(t *testing.T, what string, f func() bool) {
 
 func TestReconciler(t *testing.T) {
 	cfg, c := testenv.Start(t)
-	startManager(t, cfg)
+	opCfg := asOperator(t, cfg, c)
+	startManager(t, opCfg)
 	ctx := context.Background()
+
+	t.Run("the operator's role cannot modify a Secret", func(t *testing.T) {
+		op, err := client.New(opCfg, client.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "victim"}}
+		if err := c.Create(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.Update(ctx, sec); !apierrors.IsForbidden(err) {
+			t.Errorf("update: want Forbidden, got %v", err)
+		}
+		if err := op.Patch(ctx, sec, client.RawPatch(types.MergePatchType, []byte(`{"data":{"token":"eA=="}}`))); !apierrors.IsForbidden(err) {
+			t.Errorf("patch: want Forbidden, got %v", err)
+		}
+		if err := op.Delete(ctx, sec); !apierrors.IsForbidden(err) {
+			t.Errorf("delete: want Forbidden, got %v", err)
+		}
+	})
 
 	nsN := 0
 	newNS := func(t *testing.T) string {
