@@ -32,7 +32,10 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: TeamCoordinator is one team's concord coordination unit.
+        description: |-
+          TeamCoordinator is one team's concord coordination unit. Its name prefixes
+          the children's: Services need a DNS label, and "<name>-dragonfly-<10-digit
+          hash>" must fit the 63 characters of the controller-revision-hash pod label.
         properties:
           apiVersion:
             description: |-
@@ -258,6 +261,10 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: metadata.name must start with a letter, contain only lowercase
+            letters, digits and '-', and be at most 42 characters
+          rule: self.metadata.name.matches('^[a-z][-a-z0-9]{0,41}$')
     served: true
     storage: true
     subresources:

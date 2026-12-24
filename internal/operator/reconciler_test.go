@@ -8,6 +8,7 @@ package operator_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,9 +25,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
 
 	"github.com/Kminhas21/concord/api/v1alpha1"
 	"github.com/Kminhas21/concord/internal/operator"
@@ -37,6 +43,34 @@ const (
 	testDragonflyImage = "example.com/dragonfly:test"
 	tokenHashAnno      = "concord.kminhas21.github.io/token-hash"
 )
+
+// asOperator returns cfg impersonating a user bound to the shipped ClusterRole
+// only, so the reconciler has exactly the permissions the chart grants.
+func asOperator(t *testing.T, cfg *rest.Config, c client.Client) *rest.Config {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/helm/concord-operator/templates/role.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var role rbacv1.ClusterRole
+	if err := yaml.UnmarshalStrict(raw, &role); err != nil {
+		t.Fatal(err)
+	}
+	const user = "concord-operator-test"
+	binding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: user},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: user}},
+	}
+	for _, o := range []client.Object{&role, binding} {
+		if err := c.Create(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg = rest.CopyConfig(cfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: user}
+	return cfg
+}
 
 // startManager runs the reconciler against envtest for the life of the test.
 func startManager(t *testing.T, cfg *rest.Config) {
@@ -52,6 +86,8 @@ func startManager(t *testing.T, cfg *rest.Config) {
 		Scheme:  scheme,
 		Cache:   operator.CacheOptions(),
 		Metrics: metricsserver.Options{BindAddress: "0"},
+		// Several tests in this process each run their own manager.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +119,29 @@ func eventually(t *testing.T, what string, f func() bool) {
 
 func TestReconciler(t *testing.T) {
 	cfg, c := testenv.Start(t)
-	startManager(t, cfg)
+	opCfg := asOperator(t, cfg, c)
+	startManager(t, opCfg)
 	ctx := context.Background()
+
+	t.Run("the operator's role cannot modify a Secret", func(t *testing.T) {
+		op, err := client.New(opCfg, client.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "victim"}}
+		if err := c.Create(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.Update(ctx, sec); !apierrors.IsForbidden(err) {
+			t.Errorf("update: want Forbidden, got %v", err)
+		}
+		if err := op.Patch(ctx, sec, client.RawPatch(types.MergePatchType, []byte(`{"data":{"token":"eA=="}}`))); !apierrors.IsForbidden(err) {
+			t.Errorf("patch: want Forbidden, got %v", err)
+		}
+		if err := op.Delete(ctx, sec); !apierrors.IsForbidden(err) {
+			t.Errorf("delete: want Forbidden, got %v", err)
+		}
+	})
 
 	nsN := 0
 	newNS := func(t *testing.T) string {
@@ -505,7 +562,7 @@ func TestReconciler(t *testing.T) {
 		absent(t, &corev1.Secret{}, ns, "byo-token")
 	})
 
-	t.Run("secretRef missing blocks the Deployment until the Secret appears", func(t *testing.T) {
+	t.Run("secretRef missing blocks the Deployment", func(t *testing.T) {
 		ns := newNS(t)
 		create(t, ns, "wait", func(tc *v1alpha1.TeamCoordinator) {
 			tc.Spec.Auth.SecretRef = &v1alpha1.SecretRef{Name: "later", Key: "token"}
@@ -516,16 +573,7 @@ func TestReconciler(t *testing.T) {
 		var sts appsv1.StatefulSet
 		waitGet(t, &sts, ns, "wait-dragonfly") // other children still apply
 		absent(t, &appsv1.Deployment{}, ns, "wait-concord")
-		absent(t, &corev1.Secret{}, ns, "wait-token")
-
-		sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "later"},
-			Data: map[string][]byte{"token": []byte("abc")}}
-		if err := c.Create(ctx, sec); err != nil {
-			t.Fatal(err)
-		}
-		var dep appsv1.Deployment
-		waitGet(t, &dep, ns, "wait-concord") // via backoff retry
-		waitCond(t, ns, "wait", "Ready", metav1.ConditionFalse, "Progressing")
+		absent(t, &corev1.Secret{}, ns, "wait-token") // TestSecretRefResync covers the Secret appearing
 	})
 
 	t.Run("secretRef with a missing key is SecretNotFound and leaks no value", func(t *testing.T) {
@@ -564,6 +612,97 @@ func TestReconciler(t *testing.T) {
 		if got.ResourceVersion != sec.ResourceVersion || len(got.Labels) != 0 || len(got.OwnerReferences) != 0 ||
 			string(got.Data["token"]) != "users-own" {
 			t.Errorf("secret was touched: %+v", got.ObjectMeta)
+		}
+	})
+}
+
+// TestSecretRefResync drives Reconcile directly, one call per requeue, so the
+// documented bound is asserted without waiting for it.
+func TestSecretRefResync(t *testing.T) {
+	_, c := testenv.Start(t)
+	ctx := context.Background()
+	rec := events.NewFakeRecorder(10)
+	r := &operator.Reconciler{Client: c, APIReader: c, Recorder: rec,
+		Config: operator.Config{ConcordImage: testConcordImage, DragonflyImage: testDragonflyImage}}
+	reconcile := func(t *testing.T, name string) time.Duration {
+		t.Helper()
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.RequeueAfter
+	}
+	warnings := func() (n int) {
+		for len(rec.Events) > 0 {
+			<-rec.Events
+			n++
+		}
+		return n
+	}
+	hash := func(t *testing.T) string {
+		t.Helper()
+		var d appsv1.Deployment
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "ref-concord"}, &d); err != nil {
+			t.Fatal(err)
+		}
+		return d.Spec.Template.Annotations[tokenHashAnno]
+	}
+	const bound = time.Minute // as documented in ADR-0012
+
+	tc := newTC("ref")
+	tc.Spec.Auth.SecretRef = &v1alpha1.SecretRef{Name: "mine", Key: "token"}
+	if err := c.Create(ctx, tc); err != nil {
+		t.Fatal(err)
+	}
+	sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mine"},
+		Data: map[string][]byte{"token": []byte("one")}}
+
+	t.Run("a missing Secret is rechecked within the bound and warned about once", func(t *testing.T) {
+		for range 3 {
+			if got := reconcile(t, "ref"); got != bound {
+				t.Fatalf("RequeueAfter = %s, want %s", got, bound)
+			}
+		}
+		if n := warnings(); n != 1 {
+			t.Errorf("%d Warning events for one unchanged state, want 1", n)
+		}
+	})
+	t.Run("the recheck notices the created Secret", func(t *testing.T) {
+		if err := c.Create(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+		if got := reconcile(t, "ref"); got != bound {
+			t.Fatalf("RequeueAfter = %s, want %s", got, bound)
+		}
+		if got := hash(t); got != operator.TokenHash([]byte("one")) {
+			t.Errorf("token-hash = %s", got)
+		}
+	})
+	t.Run("the recheck rolls the pods onto a changed token", func(t *testing.T) {
+		sec.Data["token"] = []byte("two")
+		if err := c.Update(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+		reconcile(t, "ref")
+		if got := hash(t); got != operator.TokenHash([]byte("two")) {
+			t.Errorf("token-hash = %s", got)
+		}
+	})
+	t.Run("a Secret that goes missing again is warned about again", func(t *testing.T) {
+		if err := c.Delete(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+		reconcile(t, "ref")
+		if n := warnings(); n != 1 {
+			t.Errorf("%d Warning events, want 1", n)
+		}
+	})
+	t.Run("a generated token needs no timed requeue", func(t *testing.T) {
+		if err := c.Create(ctx, newTC("gen")); err != nil {
+			t.Fatal(err)
+		}
+		if got := reconcile(t, "gen"); got != 0 {
+			t.Errorf("RequeueAfter = %s, want none", got)
 		}
 	})
 }

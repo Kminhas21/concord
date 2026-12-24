@@ -86,8 +86,11 @@ type TeamCoordinatorStatus struct {
 // +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.spec.replicas`
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z][-a-z0-9]{0,41}$')",message="metadata.name must start with a letter, contain only lowercase letters, digits and '-', and be at most 42 characters"
 
-// TeamCoordinator is one team's concord coordination unit.
+// TeamCoordinator is one team's concord coordination unit. Its name prefixes
+// the children's: Services need a DNS label, and "<name>-dragonfly-<10-digit
+// hash>" must fit the 63 characters of the controller-revision-hash pod label.
 type TeamCoordinator struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

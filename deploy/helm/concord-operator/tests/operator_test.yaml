@@ -4,7 +4,19 @@ templates:
   - templates/clusterrolebinding.yaml
   - templates/leader-election-role.yaml
   - templates/deployment.yaml
+  - templates/role.yaml
 tests:
+  # controller-gen merges every marker for a resource into one rule, so any extra
+  # Secret verb changes this exact rule.
+  - it: ClusterRole can only create and read Secrets
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [create, get, list, watch]
   - it: ClusterRoleBinding binds the generated ClusterRole to the ServiceAccount
     template: templates/clusterrolebinding.yaml
     asserts:
