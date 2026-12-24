@@ -83,9 +83,9 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 
 ## Implementation Decisions
 
-**Language and shape.** A standalone Go service (ADR-0003). It runs as one long-lived local daemon; each hook invocation spawns a thin compiled Go client that makes a single RPC to the daemon over localhost TCP on a configurable port (ADR-0007).
+**Language and shape.** A standalone Go service (ADR-0003). It runs as one long-lived local daemon; each hook invocation spawns a thin compiled Go client that calls the daemon by RPC over localhost TCP on a configurable port (ADR-0007). Hosted mode changes the topology only: a container behind a cluster-internal Service (ADR-0010).
 
-**Store.** Dragonfly, holding read-hashes and intent records (ADR-0004). Chosen for access shape — high write rate, literal path-token matching, fast TTL expiry — not for scale, which the README must disclaim.
+**Store.** Dragonfly, holding read-hashes and intent records (ADR-0004). Chosen for access shape — high write rate, atomic set appends, fast TTL expiry — not for scale, which the README must disclaim.
 
 **The RPC surface (the one test seam, ADR-0007).** A typed RPC contract serves both the hook clients and the tests. The operations, at minimum:
 
@@ -94,7 +94,7 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 - `ReconcileFileChange(actor_id, path, new_hash, prior_hashes, allow_unread)` — driven by the `PostToolUse` git-status sweep, but only for paths the command actually wrote (attributed by content delta against a `PreToolUse` snapshot, ADR-0008); advances the writing actor's own read-hash after its out-of-band shell write, but only if that read-hash is one of `prior_hashes`, i.e. the actor was current just before the command. (`CheckEdit` already sees other writers' out-of-band changes because it compares against the live on-disk hash.)
 - `RegisterPredicted(actor_id, intent_text, predicted_paths)` — write the predicted footprint once at subagent start. Registering again replaces the whole record, actual footprint included.
 - `AppendActual(actor_id, path)` — append to the actual footprint; refreshes the record TTL.
-- `QueryIntent(intent_text, paths) -> {overlaps: [{actor_id, intent_text, paths}], ...}` — literal path-token intersection plus the candidate intent strings for the caller to judge; never denies.
+- `QueryIntent(intent_text, paths) -> {matches: [{actor_id, intent_text, paths, path_overlap, divergent_paths}]}` — every active intent is returned as a candidate for the caller to judge; `path_overlap` is the literal path-token intersection; never denies.
 
 **Actor identity.** Holder state is keyed on `actor_id` = `agent_id` for a subagent, `session_id` for a top-level session, compounded with the file path. Human editors and shell processes have no actor id; they record nothing but still move file hashes and are therefore caught by the version check without participating.
 
@@ -106,7 +106,7 @@ concord's safe-scope claim depends on a condition concord does not itself provid
 - `PreToolUse` on `Agent` keeps the delegation prompt; `SubagentStart`, which carries the agent id but no prompt, claims it → `RegisterPredicted` (ADR-0005).
 - The intent read path is NOT a hook, although `SubagentStart` could now inject context (ADR-0005): the orchestrator calls `QueryIntent` itself before delegating.
 
-**Intent matching.** Path overlap is a literal set-intersection over path tokens in Dragonfly. Semantic intent overlap is judged by the querying model from the returned candidate strings — concord embeds nothing and tunes no threshold (ADR-0006).
+**Intent matching.** Path overlap is a literal set-intersection over path tokens, computed in the daemon (ADR-0006, amended). Semantic intent overlap is judged by the querying model from the returned candidate strings — concord embeds nothing and tunes no threshold (ADR-0006).
 
 **Intent TTL.** Refresh-on-touch, expire-on-silence, configurable; default silence window **10 minutes (600s)**. Justified by measurement: within active work, inter-tool-call gaps reach p99.9 at 567s, so a 600s window covers 99.9% of legitimate pauses while clearing an abandoned agent's record promptly.
 
@@ -129,7 +129,7 @@ The hook client must therefore be a **compiled binary** (not a python/node scrip
 
 **What makes a good test here.** Tests exercise external behavior at the RPC seam — the sequence of calls a hook client would make — and assert on responses (allow/block, reported overlaps), never on internal storage layout. A test that reaches into Dragonfly key structure is testing implementation and is disallowed.
 
-**The seam.** One seam: the concord RPC surface (Q9, ADR-0007). Every test drives the service through `RecordRead` / `CheckEdit` / `ReconcileFileChange` / `RegisterPredicted` / `AppendActual` / `QueryIntent` against an ephemeral Dragonfly instance. This is the highest seam available and exercises both layers fully without touching Claude Code hook internals. The thin hook shell clients are kept dumb enough (marshal hook JSON → one RPC → exit code) to not warrant their own tests.
+**The seam.** One seam: the concord RPC surface (Q9, ADR-0007). Every test drives the service through `RecordRead` / `CheckEdit` / `ReconcileFileChange` / `RegisterPredicted` / `AppendActual` / `QueryIntent` against an ephemeral Dragonfly instance. This is the highest seam available and exercises both layers fully without touching Claude Code hook internals. (The hook client was first meant to be too thin to need tests. It now holds real logic, such as write attribution and prompt pairing, so it has two more seams: its pure functions in `internal/hook`, and the client itself run with real hook JSON against a daemon.)
 
 **Modules tested.** The version-check logic and the intent-registry logic, both through the RPC surface. Representative scenarios to cover:
 
@@ -140,7 +140,7 @@ The hook client must therefore be a **compiled binary** (not a python/node scrip
 - `AppendActual` refreshes TTL; a record with no touch past the silence window is gone.
 - Divergence: an actual footprint outside the predicted footprint is surfaced by a query.
 
-**Prior art.** None yet — greenfield repo. Establish the ephemeral-Dragonfly-per-test-run harness as the pattern the rest of the suite follows. Implementation proceeds test-first (TDD) over the RPC surface.
+**Prior art.** The ephemeral-Dragonfly-per-test-run harness (`test/dragonfly.go`) is the pattern the rest of the suite follows. Implementation proceeds test-first (TDD) over the RPC surface.
 
 ---
 
@@ -149,7 +149,7 @@ The hook client must therefore be a **compiled binary** (not a python/node scrip
 - Leases, TTL-based locking, fencing tokens, deadlock detection. Rejected in favor of the content hash (ADR-0002).
 - Blocking on intent overlap, in any form. The registry only informs (ADR-0001).
 - Durable memory and retrieval over past sessions — Hindsight's job (ADR-0003).
-- Kubernetes, multi-node, cross-machine coordination. Exactly one daemon per machine (ADR-0007).
+- Multi-node or cross-machine coordination in solo/local mode: exactly one daemon per machine (ADR-0007). *This line first excluded Kubernetes and all cross-machine use. ADR-0010 reversed that for hosted mode, in topology only: one networked coordination unit serves every agent that can reach it. ADR-0012 adds the operator that provisions units. Coordination state shared across units stays out of scope.*
 - Embedding-based or vector semantic matching, and any tunable similarity threshold (ADR-0006).
 - Parsing arbitrary shell commands for target paths. The Bash hole is handled by the git-status reconcile sweep or left explicitly outside the guarantee — never by fragile command parsing.
 - Exploration as safe scope for dedup. Dedup is safe only where omission is loud.
