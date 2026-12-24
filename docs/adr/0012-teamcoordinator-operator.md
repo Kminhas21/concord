@@ -16,4 +16,4 @@ Pieces #2 and #3 made a coordination unit installable with Helm. This ADR adds a
 
 - Correctness is untouched: the version check never depended on the operator, and the intent registry still never blocks. A stopped operator leaves running units serving.
 - The unit's behavior is defined in two places. The parity test catches drift in the fields it compares, not in every field; a change to the chart or builders should extend the test.
-- The operator holds cluster-wide RBAC to create workloads and read Secrets; it has no delete verb, relying on GC.
+- The operator holds cluster-wide RBAC to create workloads and to create and read Secrets, never to modify one; it has no delete verb, relying on GC.

@@ -83,7 +83,7 @@ Printer columns: Ready, Replicas, Endpoint, Age. Validation via kubebuilder mark
 
 **Reconcile.** Get CR → resolve token (generated Secret: create if absent, never overwrite; `secretRef`: uncached GET via the manager's APIReader; missing → `Ready=False/SecretNotFound`, Warning Event, **do not apply the Deployment**, return for backoff) → server-side apply each child (one field manager `concord-operator`, `ForceOwnership`, ownerReference controller=true) → read Deployment/StatefulSet status → patch `/status` only when it changed. Watches: `For(TeamCoordinator)`, `Owns(Deployment, StatefulSet, Service, NetworkPolicy, Secret)`. No timed requeue; errors return for exponential backoff. Warning Events only (reconcile failure, missing Secret).
 
-**Cache and RBAC.** Manager cache filters `Secret` by label `app.kubernetes.io/managed-by=concord-operator`. ClusterRole (from controller-gen markers): get/list/watch/create/update/patch on `teamcoordinators`, `teamcoordinators/status`, deployments, statefulsets, services, networkpolicies, secrets; create/patch on events. No delete (GC handles it).
+**Cache and RBAC.** Manager cache filters `Secret` by label `app.kubernetes.io/managed-by=concord-operator`. ClusterRole (from controller-gen markers): get/list/watch/create/update/patch on `teamcoordinators`, `teamcoordinators/status`, deployments, statefulsets, services, networkpolicies; get/list/watch/create only on secrets (created once, never modified); create/patch on events. No delete (GC handles it).
 
 **Deletion.** ownerReferences + Kubernetes GC; no finalizer. ADR-0012 records that a finalizer is added only when an out-of-namespace resource exists (ALB/DNS in piece #5).
 
