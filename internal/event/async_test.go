@@ -3,7 +3,9 @@ package event_test
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Kminhas21/concord/internal/event"
@@ -175,4 +177,87 @@ func (s *blockingSink) Publish(_ context.Context, _ event.Event) error {
 	s.once.Do(func() { s.started <- struct{}{} })
 	<-s.gate
 	return nil
+}
+
+// wedgedSink never completes a publish. It returns only when its context ends,
+// or, with ignoreCtx, only when released.
+type wedgedSink struct {
+	ignoreCtx bool
+	release   chan struct{}
+}
+
+func (s *wedgedSink) Publish(ctx context.Context, _ event.Event) error {
+	if s.ignoreCtx {
+		<-s.release
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestAsyncEmitterCloseIsBoundedWithUnresponsiveSink fills the daemon-sized
+// buffer behind a wedged sink. Close must return within its fixed bound and
+// count every abandoned event, including the one in flight, exactly once.
+func TestAsyncEmitterCloseIsBoundedWithUnresponsiveSink(t *testing.T) {
+	for name, ignoreCtx := range map[string]bool{"honours context": false, "ignores context": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const n = 1025 // one in flight plus a full buffer
+				var drops atomic.Int64
+				sink := &wedgedSink{ignoreCtx: ignoreCtx, release: make(chan struct{})}
+				defer close(sink.release)
+				em := event.NewAsyncEmitter(sink, n-1, func() { drops.Add(1) })
+				em.Emit(event.Event{ActorID: "in flight"})
+				synctest.Wait()
+				for range n - 1 {
+					em.Emit(event.Event{ActorID: "buffered"})
+				}
+
+				start := time.Now()
+				closed := make(chan struct{})
+				go func() { _ = em.Close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-time.After(time.Minute):
+					t.Fatal("Close still waiting after a minute")
+				}
+				if took := time.Since(start); took > 5*time.Second {
+					t.Fatalf("Close took %s, want at most 5s", took)
+				}
+				if got := drops.Load(); got != n {
+					t.Fatalf("drops = %d, want %d", got, n)
+				}
+				if err := em.Close(); err != nil {
+					t.Fatalf("second Close: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// slowSink takes a fixed time per publish, like a healthy but distant broker.
+type slowSink struct {
+	captureSink
+	delay time.Duration
+}
+
+func (s *slowSink) Publish(ctx context.Context, e event.Event) error {
+	time.Sleep(s.delay)
+	return s.captureSink.Publish(ctx, e)
+}
+
+func TestAsyncEmitterCloseFlushesFullBufferToHealthySink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const n = 1024
+		var drops atomic.Int64
+		sink := &slowSink{delay: 2 * time.Millisecond}
+		em := event.NewAsyncEmitter(sink, n, func() { drops.Add(1) })
+		for range n {
+			em.Emit(event.Event{ActorID: "x"})
+		}
+		_ = em.Close()
+		if got := len(sink.events()); got != n || drops.Load() != 0 {
+			t.Fatalf("delivered %d, dropped %d; want all %d delivered", got, drops.Load(), n)
+		}
+	})
 }

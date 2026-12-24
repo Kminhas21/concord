@@ -10,6 +10,10 @@ import (
 // cannot stall the drain goroutine forever.
 const defaultPublishTimeout = 5 * time.Second
 
+// closeTimeout bounds the whole flush in Close. It is one part of the daemon's
+// shutdown, which must fit Kubernetes' default 30s grace period.
+const closeTimeout = 5 * time.Second
+
 // Sink is the blocking backend an AsyncEmitter drains events to (NATS JetStream
 // in production, a fake in tests). Unlike Emitter, Publish may block and return
 // an error — the AsyncEmitter absorbs both off the coordination path.
@@ -27,6 +31,8 @@ type AsyncEmitter struct {
 	onDrop         func()
 	done           chan struct{}
 	publishTimeout time.Duration
+	ctx            context.Context // ends when Close gives up on the flush
+	abandon        context.CancelFunc
 
 	mu     sync.Mutex // guards closed and the send on ch, so Emit never races Close
 	closed bool
@@ -41,11 +47,14 @@ func NewAsyncEmitter(sink Sink, buf int, onDrop func()) *AsyncEmitter {
 	if onDrop == nil {
 		onDrop = func() {}
 	}
+	ctx, abandon := context.WithCancel(context.Background())
 	a := &AsyncEmitter{
 		ch:             make(chan Event, buf),
 		onDrop:         onDrop,
 		done:           make(chan struct{}),
 		publishTimeout: defaultPublishTimeout,
+		ctx:            ctx,
+		abandon:        abandon,
 	}
 	go a.drain(sink)
 	return a
@@ -73,15 +82,32 @@ func (a *AsyncEmitter) Emit(e Event) {
 func (a *AsyncEmitter) drain(sink Sink) {
 	defer close(a.done)
 	for e := range a.ch {
-		ctx, cancel := context.WithTimeout(context.Background(), a.publishTimeout)
-		if err := sink.Publish(ctx, e); err != nil {
+		if err := a.publish(sink, e); err != nil {
 			a.onDrop()
 		}
-		cancel()
 	}
 }
 
-// Close stops accepting events and waits for the buffer to drain. It is
+// publish sends one event. Once the flush is abandoned it returns at once, even
+// if the sink ignores its context (a NATS client can block on its own lock).
+func (a *AsyncEmitter) publish(sink Sink, e Event) error {
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, a.publishTimeout)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- sink.Publish(ctx, e) }()
+	select {
+	case err := <-result:
+		return err
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+}
+
+// Close stops accepting events and flushes the buffer for at most closeTimeout;
+// events still unpublished then are dropped (onDrop is called for each). It is
 // idempotent and safe to call concurrently with Emit.
 func (a *AsyncEmitter) Close() error {
 	a.mu.Lock()
@@ -92,6 +118,9 @@ func (a *AsyncEmitter) Close() error {
 	a.closed = true
 	close(a.ch) // safe: Emit only sends under mu, and never after closed is set
 	a.mu.Unlock()
+	timer := time.AfterFunc(closeTimeout, a.abandon)
+	defer timer.Stop()
 	<-a.done
+	a.abandon()
 	return nil
 }
