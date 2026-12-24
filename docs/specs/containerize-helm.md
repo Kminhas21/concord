@@ -10,7 +10,7 @@ concord ships today as local binaries (a daemon + hook client) and a docker-comp
 
 Produce two artifacts and a grounded test gate:
 
-1. **A canonical container image.** Promote the existing multi-stage distroless build into a first-class `deploy/docker/Dockerfile` that produces one image carrying both binaries (`/concord` default entrypoint, `/event-web` override). It is built (no push) on every PR, and published multi-arch (amd64+arm64) to **GHCR** on version tags by the release workflow's buildx job.
+1. **A canonical container image.** Promote the existing multi-stage distroless build into a first-class `deploy/docker/Dockerfile` that produces one image carrying both binaries (`/concord` default entrypoint, `/event-web` override). It is built (no push) on every PR, and published multi-arch (amd64+arm64) to **GHCR** on version tags by the release workflow's `image` job.
 
 2. **A Helm chart — `deploy/helm/concord/`** — deploying one **coordination unit**: a stateless `concord` Deployment behind a ClusterIP Service, and a single-instance Dragonfly StatefulSet behind a headless Service, wired together through config. Hand-written and minimal, with a tight `values.yaml` surface and the standard `app.kubernetes.io/*` labels. This is the exact unit the operator will later stamp out per team.
 

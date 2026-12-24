@@ -201,7 +201,7 @@ jobs:
   # image — build the canonical concord image on every PR, WITHOUT pushing, so a
   # change that breaks the container build is caught before merge. Publishing the
   # multi-arch image to GHCR happens only on a version tag (release.yml's
-  # buildx job). Read-only permissions: no registry write here.
+  # `image` job). Read-only permissions: no registry write here.
   # ---------------------------------------------------------------------------
   image:
     name: image (build)

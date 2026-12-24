@@ -52,7 +52,7 @@ concord runs as one long-lived local daemon. Claude Code invokes the thin
 |---|---|---|
 | `PreToolUse` | Edit/Write/MultiEdit/NotebookEdit | `CheckEdit` — blocks a stale edit (exit 2) |
 | `PreToolUse` | Bash/PowerShell | no RPC; snapshots HEAD and the dirty files' hashes, so the sweep can tell what the command wrote |
-| `PreToolUse` | Agent | no RPC; keeps the delegation prompt for `SubagentStart`, whose own input has none |
+| `PreToolUse` | Agent/Task | no RPC; keeps the delegation prompt for `SubagentStart`, whose own input has none |
 | `PostToolUse` | Read | `RecordRead` — records the read-hash (plus `AppendActual` with `CONCORD_RECORD_READS`) |
 | `PostToolUse` | edit tools | `RecordRead` (advance own hash) + `AppendActual` |
 | `PostToolUse`, `PostToolUseFailure` | Bash/PowerShell | `git status` sweep → `ReconcileFileChange` + `AppendActual` for files the command created, changed or deleted; the read-hash advances only if the actor was current on the file just before (ADR-0008) |
