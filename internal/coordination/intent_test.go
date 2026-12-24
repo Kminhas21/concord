@@ -84,3 +84,35 @@ func TestIntentWrittenDuringEvictionIsReturnedByNextQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestReRegisteringStartsACleanFootprint(t *testing.T) {
+	c := newTestClient(t)
+	registerPredicted(t, c, "agent-rereg", "first task", "rereg/auth/login.go")
+	appendActual(t, c, "agent-rereg", "rereg/db/schema.go")
+
+	registerPredicted(t, c, "agent-rereg", "second task", "rereg/ui/page.go")
+
+	m := findMatch(queryIntent(t, c, "q", "rereg/ui/page.go"), "agent-rereg")
+	if m == nil {
+		t.Fatal("agent-rereg not returned")
+	}
+	if got := m.GetDivergentPaths(); len(got) != 0 {
+		t.Fatalf("the replaced footprint's paths show up as divergence: %v", got)
+	}
+}
+
+// A registration naming no text and no paths is still a live record; only the
+// silence window may expire it.
+func TestEmptyRegistrationIsNotReportedAsExpired(t *testing.T) {
+	c, events := eventsFixture(t)
+	registerPredicted(t, c, "agent-empty", "")
+
+	if findMatch(queryIntent(t, c, "q", "empty/x.go"), "agent-empty") == nil {
+		t.Fatal("live record missing from the query")
+	}
+	for _, e := range events.ofType(event.TypeIntentExpired) {
+		if e.ActorID == "agent-empty" {
+			t.Fatal("intent_expired reported for a live record")
+		}
+	}
+}
