@@ -1,6 +1,6 @@
 module github.com/Kminhas21/concord
 
-go 1.26.5
+go 1.26.12
 
 require (
 	connectrpc.com/connect v1.20.0

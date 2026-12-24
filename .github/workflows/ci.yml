@@ -26,10 +26,6 @@ defaults:
   run:
     shell: bash
 
-# One place to bump the Go version for every job.
-env:
-  GO_VERSION: "1.26.5"
-
 jobs:
   # ---------------------------------------------------------------------------
   # gate — the green gate, across a matrix of operating systems.
@@ -53,8 +49,13 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
+
+      # go.mod declares the Go version; the Dockerfile cannot read it, so check it.
+      - name: Dockerfile Go version matches go.mod
+        if: runner.os == 'Linux'
+        run: grep -q "golang:$(go list -m -f '{{.GoVersion}}') " deploy/docker/Dockerfile
 
       # Codegen currency + gofmt are OS-independent — run once, on Linux.
       - name: Install codegen tools
@@ -122,7 +123,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: false # the golangci-lint action manages its own cache
 
       - uses: golangci/golangci-lint-action@v6
@@ -132,8 +133,8 @@ jobs:
           # instead of downloading the prebuilt binary. golangci-lint refuses to
           # run when go.mod targets a newer Go than the Go it was *built* with,
           # and the prebuilt v1.64.8 binary is built with go1.24 while this
-          # module targets 1.26.5. goinstall compiles it with 1.26.5, so the
-          # build-Go >= target-Go guard is satisfied.
+          # module targets the newer go.mod version. goinstall compiles it with
+          # that version, so the build-Go >= target-Go guard is satisfied.
           install-mode: goinstall
 
   # ---------------------------------------------------------------------------
@@ -149,7 +150,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
 
       - name: Install envtest assets

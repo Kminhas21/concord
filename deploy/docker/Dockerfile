@@ -5,7 +5,7 @@
 # multi-arch to GHCR by the release workflow (buildx) on a version tag.
 # (GoReleaser handles the binaries + GitHub Release, not the image — see DECISIONS.)
 #
-# golang:1.26.5 matches go.mod's `go 1.26.5`, so the build needs no GOTOOLCHAIN
+# golang:1.26.12 matches go.mod's `go 1.26.12`, so the build needs no GOTOOLCHAIN
 # download and stays hermetic.
 #
 # --platform=$BUILDPLATFORM pins the build stage to the native build host (never
@@ -15,7 +15,7 @@
 # `docker build` builds for the host arch (native), and a buildx
 # `--platform linux/amd64,linux/arm64` build cross-compiles both fast — the final
 # distroless stage only COPYs the binary, so no emulation is needed anywhere.
-FROM --platform=$BUILDPLATFORM golang:1.26.5 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
