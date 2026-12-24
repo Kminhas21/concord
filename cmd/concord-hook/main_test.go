@@ -90,7 +90,10 @@ func TestHookHelper(t *testing.T) {
 // runHook runs one concord-hook process in dir with the given stdin.
 func runHook(t *testing.T, dir, subcommand string, stdin []byte, env ...string) (code int, stdout, stderr string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$")
+	// Bounded so that a hook that never returns fails the test instead of hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookHelper$")
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "CONCORD_HOOK_HELPER=1", "CONCORD_HOOK_SUBCOMMAND="+subcommand), env...)
 	cmd.Stdin = bytes.NewReader(stdin)

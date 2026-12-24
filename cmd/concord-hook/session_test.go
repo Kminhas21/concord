@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -401,5 +402,57 @@ func TestPathCasingSharesOneKey(t *testing.T) {
 		other := *s
 		other.dir = spell(s.dir)
 		other.wantEdit("foo.go", true)
+	}
+}
+
+// hungDaemon accepts connections and never answers.
+func hungDaemon(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0") // the kernel completes the handshake; nothing ever reads
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return "http://" + l.Addr().String()
+}
+
+func TestHungDaemonDoesNotStallTheHook(t *testing.T) {
+	const limit = 8 * time.Second // the 2s RPC budget plus process and git startup on a busy machine
+	s := newSession(t, hungDaemon(t))
+	timed := func(name string, hook func()) {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			hook()
+			if took := time.Since(start); took > limit {
+				t.Errorf("took %s, want under %s", took, limit)
+			}
+		})
+	}
+	timed("pre-edit check", func() {
+		code, _, stderr := s.hook(payload(t, "PostToolUse", "Read", map[string]any{
+			"hook_event_name": "PreToolUse", "tool_name": "Edit",
+			"tool_input": map[string]any{"file_path": filepath.Join(s.dir, "foo.go")},
+		}))
+		if code != 0 || !strings.Contains(stderr, "version check unavailable") {
+			t.Errorf("exit=%d stderr=%q, want a fail-open", code, stderr)
+		}
+	})
+	timed("advisory hook with many RPCs", func() {
+		s.shell(func() {
+			for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+				s.write(name, "x")
+			}
+		})
+	})
+}
+
+func TestSampleSettingsBoundEveryHook(t *testing.T) {
+	for _, h := range [][2]string{
+		{"PreToolUse", "Edit"}, {"PreToolUse", "Bash"}, {"PostToolUse", "Bash"},
+		{"PostToolUseFailure", "Bash"}, {"SubagentStart", ""},
+	} {
+		if subcommand, timeout := sampleHook(t, h[0], h[1]); subcommand == "" || timeout < 1 || timeout > 30 {
+			t.Errorf("%s %s: subcommand=%q timeout=%d, want a wired hook with a timeout of at most 30s", h[0], h[1], subcommand, timeout)
+		}
 	}
 }

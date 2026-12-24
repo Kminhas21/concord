@@ -47,6 +47,14 @@ func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
+// rpcBudget bounds all RPCs of one hook process together, so a daemon that
+// accepts connections but never answers does not stall the agent. gitBudget
+// bounds one git call. The sample settings' hook timeout backs both up.
+const (
+	rpcBudget = 2 * time.Second
+	gitBudget = 5 * time.Second
+)
+
 func newClient() concordv1connect.CoordinationServiceClient {
 	hc := http.DefaultClient
 	// Trimmed: a Kubernetes Secret value often ends in a newline.
@@ -66,9 +74,9 @@ var (
 // or "" when not in a git repo. Memoized for the process.
 func repoRoot() string {
 	rootOnce.Do(func() {
-		out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+		out, err := runGit(context.Background(), ".", "", "rev-parse", "--show-toplevel")
 		if err == nil {
-			rootVal = strings.TrimSpace(string(out))
+			rootVal = strings.TrimSpace(out)
 		}
 	})
 	return rootVal
@@ -142,9 +150,12 @@ func preToolUse(ctx context.Context, in hook.Input) {
 		fmt.Fprintln(os.Stderr, "concord-hook: hashing", raw, ":", err)
 		os.Exit(0)
 	}
+	key := canonical(raw)
+	ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+	defer cancel()
 	resp, err := newClient().CheckEdit(ctx, connect.NewRequest(&concordv1.CheckEditRequest{
 		ActorId:     in.ActorID(),
-		Path:        canonical(raw),
+		Path:        key,
 		CurrentHash: currentHash,
 	}))
 	if connect.CodeOf(err) == connect.CodeUnauthenticated {
@@ -172,6 +183,8 @@ func postToolUse(ctx context.Context, in hook.Input) {
 	case in.ToolName == "Read":
 		raw := in.ToolInput.FilePath
 		key := canonical(raw)
+		ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+		defer cancel()
 		recordRead(ctx, c, actor, key, raw)
 		// Exploration dedup: opt in with CONCORD_RECORD_READS to also add reads
 		// to the actual footprint (SPEC user story 16).
@@ -183,6 +196,8 @@ func postToolUse(ctx context.Context, in hook.Input) {
 		// blocked on its own change, and record the write in the footprint.
 		raw := in.EditPath()
 		key := canonical(raw)
+		ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+		defer cancel()
 		recordRead(ctx, c, actor, key, raw)
 		appendActual(ctx, c, actor, key)
 	case hook.IsShellTool(in.ToolName):
@@ -195,6 +210,8 @@ func postToolUse(ctx context.Context, in hook.Input) {
 // Best-effort; always exits 0.
 func subagentStart(ctx context.Context, in hook.Input) {
 	if in.Prompt != "" {
+		ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+		defer cancel()
 		_, _ = newClient().RegisterPredicted(ctx, connect.NewRequest(&concordv1.RegisterPredictedRequest{
 			ActorId:        in.ActorID(),
 			IntentText:     in.Prompt,
@@ -247,7 +264,10 @@ func removeOld(pattern string, maxAge time.Duration) {
 
 // runGit runs git in root and returns its output.
 func runGit(ctx context.Context, root, stdin string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitBudget)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
+	cmd.WaitDelay = time.Second // a grandchild holding the output pipe must not outlive the budget
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.Output()
 	return string(out), err
@@ -406,11 +426,16 @@ func reconcileShellWrites(ctx context.Context, c concordv1connect.CoordinationSe
 	if !ok || before.Root != repoRoot() {
 		return
 	}
-	for _, w := range shellRewrites(ctx, before) {
-		key := canonical(w.Path)
+	rewrites := shellRewrites(ctx, before)
+	ctx, cancel := context.WithTimeout(ctx, rpcBudget)
+	defer cancel()
+	for _, w := range rewrites {
 		_, _ = c.ReconcileFileChange(ctx, connect.NewRequest(&concordv1.ReconcileFileChangeRequest{
-			ActorId: actor, Path: key, NewHash: w.NewHash, PriorHashes: w.PriorHashes, AllowUnread: w.AllowUnread,
+			ActorId: actor, Path: canonical(w.Path), NewHash: w.NewHash, PriorHashes: w.PriorHashes, AllowUnread: w.AllowUnread,
 		}))
-		appendActual(ctx, c, actor, key)
+	}
+	// Footprints second: if the budget runs out, the advisory part is what is lost.
+	for _, w := range rewrites {
+		appendActual(ctx, c, actor, canonical(w.Path))
 	}
 }
