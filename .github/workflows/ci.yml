@@ -169,6 +169,30 @@ jobs:
         run: go test -race ./...
 
   # ---------------------------------------------------------------------------
+  # govulncheck — fails when our code can reach a known vulnerability. A newly
+  # published one can turn this red with no code change; bump the module or Go.
+  # ---------------------------------------------------------------------------
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules
+        run: bash scripts/retry.sh go mod download
+
+      - name: Install govulncheck
+        run: bash scripts/retry.sh go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: govulncheck
+        run: govulncheck ./...
+
+  # ---------------------------------------------------------------------------
   # image — build the canonical concord image on every PR, WITHOUT pushing, so a
   # change that breaks the container build is caught before merge. Publishing the
   # multi-arch image to GHCR happens only on a version tag (release workflow +
