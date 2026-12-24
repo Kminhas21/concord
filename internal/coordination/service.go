@@ -6,6 +6,7 @@ package coordination
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -119,10 +120,21 @@ func (s *Service) RecordRead(ctx context.Context, req *connect.Request[concordv1
 
 // ReconcileFileChange advances the calling actor's own read-hash for a path it
 // rewrote out of band, so that actor is not falsely blocked on its own change.
+// It does so only when the actor was current just before the rewrite: advancing
+// a stale actor would hide the foreign change it never read (ADR-0008).
 // It touches only this actor's record; other actors keep their read-hashes and
 // stay protected against the new content.
 func (s *Service) ReconcileFileChange(ctx context.Context, req *connect.Request[concordv1.ReconcileFileChangeRequest]) (*connect.Response[concordv1.ReconcileFileChangeResponse], error) {
 	m := req.Msg
+	if priors := m.GetPriorHashes(); len(priors) > 0 {
+		stored, found, err := s.readHashes.GetReadHash(ctx, m.GetActorId(), m.GetPath())
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		if found && !slices.Contains(priors, stored) || !found && !m.GetAllowUnread() {
+			return connect.NewResponse(&concordv1.ReconcileFileChangeResponse{}), nil
+		}
+	}
 	if err := s.readHashes.PutReadHash(ctx, m.GetActorId(), m.GetPath(), m.GetNewHash()); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

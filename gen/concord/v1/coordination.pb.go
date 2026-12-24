@@ -321,10 +321,23 @@ func (x *CheckEditResponse) GetMessage() string {
 }
 
 type ReconcileFileChangeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ActorId       string                 `protobuf:"bytes,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
-	NewHash       string                 `protobuf:"bytes,3,opt,name=new_hash,json=newHash,proto3" json:"new_hash,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	ActorId string                 `protobuf:"bytes,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	Path    string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	// new_hash is the content the actor's command left on disk. Empty means the
+	// command deleted the file.
+	NewHash string `protobuf:"bytes,3,opt,name=new_hash,json=newHash,proto3" json:"new_hash,omitempty"`
+	// prior_hashes are the hashes the file may have had immediately before the
+	// command (more than one when line-ending conversion makes the on-disk form
+	// ambiguous; empty string for a file that did not exist). The read-hash
+	// advances only if the actor's recorded one is among them, i.e. the actor was
+	// current. Leaving this unset advances unconditionally: that is the behavior
+	// of clients that predate the field, and it can hide a foreign change.
+	PriorHashes []string `protobuf:"bytes,4,rep,name=prior_hashes,json=priorHashes,proto3" json:"prior_hashes,omitempty"`
+	// allow_unread also advances an actor that has no recorded read of the path.
+	// Set it only when the file was absent or git-clean before the command.
+	// Ignored when prior_hashes is unset.
+	AllowUnread   bool `protobuf:"varint,5,opt,name=allow_unread,json=allowUnread,proto3" json:"allow_unread,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -378,6 +391,20 @@ func (x *ReconcileFileChangeRequest) GetNewHash() string {
 		return x.NewHash
 	}
 	return ""
+}
+
+func (x *ReconcileFileChangeRequest) GetPriorHashes() []string {
+	if x != nil {
+		return x.PriorHashes
+	}
+	return nil
+}
+
+func (x *ReconcileFileChangeRequest) GetAllowUnread() bool {
+	if x != nil {
+		return x.AllowUnread
+	}
+	return false
 }
 
 type ReconcileFileChangeResponse struct {
@@ -800,11 +827,13 @@ const file_concord_v1_coordination_proto_rawDesc = "" +
 	"\fcurrent_hash\x18\x03 \x01(\tR\vcurrentHash\"G\n" +
 	"\x11CheckEditResponse\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"f\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xac\x01\n" +
 	"\x1aReconcileFileChangeRequest\x12\x19\n" +
 	"\bactor_id\x18\x01 \x01(\tR\aactorId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x19\n" +
-	"\bnew_hash\x18\x03 \x01(\tR\anewHash\"\x1d\n" +
+	"\bnew_hash\x18\x03 \x01(\tR\anewHash\x12!\n" +
+	"\fprior_hashes\x18\x04 \x03(\tR\vpriorHashes\x12!\n" +
+	"\fallow_unread\x18\x05 \x01(\bR\vallowUnread\"\x1d\n" +
 	"\x1bReconcileFileChangeResponse\"\x7f\n" +
 	"\x18RegisterPredictedRequest\x12\x19\n" +
 	"\bactor_id\x18\x01 \x01(\tR\aactorId\x12\x1f\n" +

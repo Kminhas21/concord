@@ -388,3 +388,37 @@ func TestCheckEditIsolatedPerActor(t *testing.T) {
 		t.Fatal("actor B's edit was allowed on actor A's read; freshness is not isolated per actor")
 	}
 }
+
+func TestReconcileAdvancesOnlyACurrentActor(t *testing.T) {
+	c := newTestClient(t)
+	for _, tc := range []struct {
+		name        string
+		read        []string // recorded read-hash, if any
+		priors      []string
+		allowUnread bool
+		want        bool // edit of the rewritten content allowed
+	}{
+		{"current", []string{"v1"}, []string{"v1"}, false, true},
+		{"current in the other on-disk form", []string{"v1-crlf"}, []string{"v1", "v1-crlf"}, true, true},
+		{"stale", []string{"v1"}, []string{"human"}, false, false},
+		{"stale although unread is allowed", []string{"v1"}, []string{"human"}, true, false},
+		{"never read", nil, []string{"human"}, false, false},
+		{"never read, absent or clean before", nil, []string{""}, true, true},
+		{"client without prior_hashes", []string{"v1"}, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actor, path := "prior-"+tc.name, "prior.go"
+			for _, h := range tc.read {
+				recordRead(t, c, actor, path, h)
+			}
+			if _, err := c.ReconcileFileChange(context.Background(), connect.NewRequest(&concordv1.ReconcileFileChangeRequest{
+				ActorId: actor, Path: path, NewHash: "rewritten", PriorHashes: tc.priors, AllowUnread: tc.allowUnread,
+			})); err != nil {
+				t.Fatal(err)
+			}
+			if got := checkEdit(t, c, actor, path, "rewritten").GetAllowed(); got != tc.want {
+				t.Fatalf("edit allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

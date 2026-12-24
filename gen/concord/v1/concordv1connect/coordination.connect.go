@@ -67,7 +67,8 @@ type CoordinationServiceClient interface {
 	CheckEdit(context.Context, *connect.Request[v1.CheckEditRequest]) (*connect.Response[v1.CheckEditResponse], error)
 	// ReconcileFileChange advances the calling actor's own read-hash after that
 	// actor rewrote a path out of band (e.g. a shell command), so the actor is
-	// not falsely blocked on its own change. Other actors are unaffected.
+	// not falsely blocked on its own change. An actor that was already stale on
+	// the path stays stale (see prior_hashes). Other actors are unaffected.
 	ReconcileFileChange(context.Context, *connect.Request[v1.ReconcileFileChangeRequest]) (*connect.Response[v1.ReconcileFileChangeResponse], error)
 	// RegisterPredicted records an actor's predicted footprint once at subagent
 	// start, from the delegation prompt. Advisory only.
@@ -194,7 +195,8 @@ type CoordinationServiceHandler interface {
 	CheckEdit(context.Context, *connect.Request[v1.CheckEditRequest]) (*connect.Response[v1.CheckEditResponse], error)
 	// ReconcileFileChange advances the calling actor's own read-hash after that
 	// actor rewrote a path out of band (e.g. a shell command), so the actor is
-	// not falsely blocked on its own change. Other actors are unaffected.
+	// not falsely blocked on its own change. An actor that was already stale on
+	// the path stays stale (see prior_hashes). Other actors are unaffected.
 	ReconcileFileChange(context.Context, *connect.Request[v1.ReconcileFileChangeRequest]) (*connect.Response[v1.ReconcileFileChangeResponse], error)
 	// RegisterPredicted records an actor's predicted footprint once at subagent
 	// start, from the delegation prompt. Advisory only.
