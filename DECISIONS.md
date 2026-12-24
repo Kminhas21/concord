@@ -516,3 +516,9 @@ Format per entry:
 **Alternatives:** `git cat-file --batch --filters` to get a clean file's on-disk form — rejected, it reports unfiltered sizes, so its output cannot be split reliably; the client compares the LF and CRLF forms instead. Injecting context at `SubagentStart` — now possible, not built.
 **Upgrade:** Update the client and the daemon together, and copy the sample hook settings again.
 **Links:** ADR-0005, ADR-0008, ADR-0011 (amendments); issues #21–#26; docs/hooks/settings.sample.json.
+
+## 2026-12-24 — Stop development after platform piece #4
+**Decision:** No further features. Platform pieces 5 to 7 (#11, #12, #13) and #42 are closed as not planned. The README says what Claude Code now does itself and what concord still adds.
+**Why:** Claude Code 2.1.208 (2026-07-14, before concord's first commit) already lets its Edit tool handle a file that changed after the last read. A run of 2.1.358 with no concord hooks lost no change: it refused same-line edits and whole-file writes, and applied edits to other lines while keeping the other writer's change. What concord's version check adds is a forced re-read, which is too little to justify more infrastructure.
+**Alternatives:** Build pieces 5 to 7 anyway — rejected, they add infrastructure around a check few users need. Detect changes that break code in other files — a different product, not an extension of a per-file hash check.
+**Links:** README "Status"; docs/PLATFORM-ROADMAP.md; https://code.claude.com/docs/en/tools-reference#edit-tool-behavior.
