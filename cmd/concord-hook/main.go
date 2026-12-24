@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	concordv1 "github.com/Kminhas21/concord/gen/concord/v1"
@@ -130,7 +131,7 @@ func main() {
 // (exit 0) if the daemon is unreachable.
 func preToolUse(ctx context.Context, in hook.Input) {
 	if hook.IsShellTool(in.ToolName) {
-		snapshotDirtyState(ctx, in.ActorID())
+		snapshotDirtyState(ctx, in)
 		os.Exit(0)
 	}
 	raw := in.EditPath()
@@ -186,7 +187,7 @@ func postToolUse(ctx context.Context, in hook.Input) {
 		recordRead(ctx, c, actor, key, raw)
 		appendActual(ctx, c, actor, key)
 	case hook.IsShellTool(in.ToolName):
-		reconcileShellWrites(ctx, c, actor)
+		reconcileShellWrites(ctx, c, in)
 	}
 	os.Exit(0)
 }
@@ -228,10 +229,21 @@ func appendActual(ctx context.Context, c concordv1connect.CoordinationServiceCli
 	}))
 }
 
-// snapshotPath is the temp-file holding an actor's before-command dirty-file
-// hashes, between its PreToolUse and PostToolUse shell hooks.
-func snapshotPath(actor string) string {
-	return filepath.Join(os.TempDir(), hook.SnapshotName(actor))
+// snapshotPath is the temp file holding the snapshot of one shell command,
+// between its PreToolUse and PostToolUse hooks.
+func snapshotPath(in hook.Input) string {
+	return filepath.Join(os.TempDir(), hook.SnapshotName(in.ActorID(), in.ToolUseID))
+}
+
+// removeOld deletes temp files left by tool calls that never completed (denied
+// or interrupted).
+func removeOld(pattern string, maxAge time.Duration) {
+	files, _ := filepath.Glob(filepath.Join(os.TempDir(), pattern))
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil && time.Since(info.ModTime()) > maxAge {
+			_ = os.Remove(f)
+		}
+	}
 }
 
 // runGit runs git in root and returns its output.
@@ -253,7 +265,7 @@ type snapshot struct {
 // takeSnapshot scans the working tree. ok is false when git status failed,
 // which must not be mistaken for a clean tree.
 func takeSnapshot(ctx context.Context, root string) (s snapshot, ok bool) {
-	out, err := runGit(ctx, root, "", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "-z")
+	out, err := runGit(ctx, root, "", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "-uall", "-z")
 	if err != nil {
 		return s, false
 	}
@@ -261,11 +273,21 @@ func takeSnapshot(ctx context.Context, root string) (s snapshot, ok bool) {
 	return snapshot{Root: root, Head: head, Dirty: hashFiles(root, paths)}, true
 }
 
+// hashBudget bounds hashing per scan, so a repository with a huge untracked tree
+// does not stall every shell call. Files past it are not reconciled; git lists
+// tracked changes first, so untracked files are the ones to go.
+const hashBudget = 2 * time.Second
+
 // hashFiles maps each path to its on-disk hash: "" when the file does not
-// exist, hook.UnknownHash when it cannot be read.
+// exist, hook.UnknownHash when it cannot be read or the budget ran out.
 func hashFiles(root string, paths []string) map[string]string {
 	m := make(map[string]string, len(paths))
+	deadline := time.Now().Add(hashBudget)
 	for _, p := range paths {
+		if time.Now().After(deadline) {
+			m[p] = hook.UnknownHash
+			continue
+		}
 		h, _, err := hashing.HashFile(filepath.Join(root, p))
 		if err != nil {
 			h = hook.UnknownHash
@@ -279,7 +301,8 @@ func hashFiles(root string, paths []string) map[string]string {
 // runs. On git failure it writes nothing, so the post-command sweep, finding no
 // snapshot, reconciles nothing: correctness before the convenience of avoiding a
 // false self-block.
-func snapshotDirtyState(ctx context.Context, actor string) {
+func snapshotDirtyState(ctx context.Context, in hook.Input) {
+	removeOld("concord-shell-*", 24*time.Hour)
 	root := repoRoot()
 	if root == "" {
 		return // not a git repo: the reconcile sweep is a no-op anyway (accepted gap)
@@ -292,7 +315,7 @@ func snapshotDirtyState(ctx context.Context, actor string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(snapshotPath(actor), b, 0o600)
+	_ = os.WriteFile(snapshotPath(in), b, 0o600)
 }
 
 // readSnapshot loads the before-command snapshot. ok is false when none exists
@@ -353,7 +376,7 @@ func shellRewrites(ctx context.Context, before snapshot) []hook.Rewrite {
 	for p, h := range after {
 		_, wasDirty := before.Dirty[p]
 		switch {
-		case h == hook.UnknownHash || h == "" || strings.Contains(p, "\n"): // cat-file takes one object per line
+		case h == hook.UnknownHash || strings.Contains(p, "\n"): // cat-file takes one object per line
 			delete(after, p)
 		case !wasDirty && before.Head != "":
 			clean = append(clean, p)
@@ -375,8 +398,9 @@ func shellRewrites(ctx context.Context, before snapshot) []hook.Rewrite {
 // the daemon can advance the actor's read-hash where it was current before the
 // command (ADR-0008). Without a snapshot it reconciles nothing. Silently does
 // nothing outside a git working tree.
-func reconcileShellWrites(ctx context.Context, c concordv1connect.CoordinationServiceClient, actor string) {
-	snap := snapshotPath(actor)
+func reconcileShellWrites(ctx context.Context, c concordv1connect.CoordinationServiceClient, in hook.Input) {
+	actor := in.ActorID()
+	snap := snapshotPath(in)
 	before, ok := readSnapshot(snap)
 	_ = os.Remove(snap) // one snapshot per command
 	// In another repository the same relative path names a different file.

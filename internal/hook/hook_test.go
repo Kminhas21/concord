@@ -116,16 +116,19 @@ func TestReconcileTargets(t *testing.T) {
 		"clean.go":     "new6",
 		"chmod.go":     "blob7", // clean before, only its mode changed
 		"created.go":   "fresh5",
+		"deleted.go":   "",
 	}
 	committed := map[string][]string{
 		"clean.go":     {"blob6", "crlf6"},
 		"chmod.go":     {"blob7"},
+		"deleted.go":   {"blob8"},
 		"rewritten.go": {"blob3"}, // dirty before: the committed form is not the prior
 	}
 	want := []hook.Rewrite{
 		{Path: "chmod.go", NewHash: "blob7", PriorHashes: []string{"blob7"}},
 		{Path: "clean.go", NewHash: "new6", PriorHashes: []string{"blob6", "crlf6"}, AllowUnread: true},
 		{Path: "created.go", NewHash: "fresh5", PriorHashes: []string{""}, AllowUnread: true},
+		{Path: "deleted.go", NewHash: "", PriorHashes: []string{"blob8"}, AllowUnread: true},
 		{Path: "removed.go", NewHash: "new", PriorHashes: []string{""}, AllowUnread: true},
 		{Path: "rewritten.go", NewHash: "new4", PriorHashes: []string{"old3"}},
 	}
@@ -135,20 +138,20 @@ func TestReconcileTargets(t *testing.T) {
 }
 
 func TestSnapshotName(t *testing.T) {
-	a := hook.SnapshotName("agent-7")
-	// Stable for the same actor, distinct per actor, and a filesystem-safe base
-	// name (no separators) so it lives cleanly in the temp dir.
-	if a != hook.SnapshotName("agent-7") {
-		t.Fatal("SnapshotName is not stable for one actor")
+	a := hook.SnapshotName("agent-7", "toolu_1")
+	// Stable for one command, distinct per actor and per command, and a
+	// filesystem-safe base name (no separators) so it lives cleanly in the temp dir.
+	if a != hook.SnapshotName("agent-7", "toolu_1") {
+		t.Fatal("SnapshotName is not stable for one command")
 	}
-	if a == hook.SnapshotName("agent-8") {
-		t.Fatal("SnapshotName collides across actors")
+	if a == hook.SnapshotName("agent-8", "toolu_1") || a == hook.SnapshotName("agent-7", "toolu_2") {
+		t.Fatal("SnapshotName collides across actors or commands")
 	}
 	if strings.ContainsAny(a, `/\`) {
 		t.Fatalf("SnapshotName %q contains a path separator", a)
 	}
 	// An actor id with path-hostile characters still yields a safe name.
-	if got := hook.SnapshotName("sess/../..\\x:y"); strings.ContainsAny(got, `/\:`) {
+	if got := hook.SnapshotName("sess/../..\\x:y", "../a"); strings.ContainsAny(got, `/\:`) {
 		t.Fatalf("SnapshotName did not sanitize hostile actor id: %q", got)
 	}
 }

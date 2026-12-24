@@ -1,5 +1,5 @@
 {
-  "//": "Sample Claude Code hook wiring for concord. Put concord-hook on PATH and run the concord daemon. There is deliberately no FileChanged hook (see docs/spikes/filechanged.md); shell writes are reconciled by the Bash|PowerShell PreToolUse snapshot + PostToolUse content-delta sweep (ADR-0008).",
+  "//": "Sample Claude Code hook wiring for concord. Put concord-hook on PATH and run the concord daemon. There is deliberately no FileChanged hook (see docs/spikes/filechanged.md); shell writes are reconciled by the Bash|PowerShell PreToolUse snapshot + PostToolUse/PostToolUseFailure content-delta sweep (ADR-0008).",
   "hooks": {
     "PreToolUse": [
       {
@@ -15,6 +15,13 @@
     "PostToolUse": [
       {
         "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "concord-hook post-tool-use" }]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "//": "A command that exits non-zero fires this event instead of PostToolUse, but may still have written files.",
+        "matcher": "Bash|PowerShell",
         "hooks": [{ "type": "command", "command": "concord-hook post-tool-use" }]
       }
     ],

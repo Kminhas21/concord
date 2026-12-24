@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,15 +110,55 @@ func (s *session) remove(path string) {
 	}
 }
 
-func (s *session) hook(subcommand string, in []byte) (int, string, string) {
+// sampleHook returns the concord-hook subcommand and timeout the sample settings
+// wire for an event and tool, or "" when they wire none.
+func sampleHook(t *testing.T, event, tool string) (subcommand string, timeout int) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(testdata, "../../../docs/hooks/settings.sample.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct {
+		Hooks map[string][]struct {
+			Matcher string
+			Hooks   []struct {
+				Command string
+				Timeout int
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range settings.Hooks[event] {
+		if m.Matcher == "" || slices.Contains(strings.Split(m.Matcher, "|"), tool) {
+			return strings.TrimPrefix(m.Hooks[0].Command, "concord-hook "), m.Hooks[0].Timeout
+		}
+	}
+	return "", 0
+}
+
+// hook delivers a payload the way Claude Code would under the sample settings.
+func (s *session) hook(in []byte) (code int, stdout, stderr string) {
 	s.t.Helper()
+	var p struct {
+		Event string `json:"hook_event_name"`
+		Tool  string `json:"tool_name"`
+	}
+	if err := json.Unmarshal(in, &p); err != nil {
+		s.t.Fatal(err)
+	}
+	subcommand, _ := sampleHook(s.t, p.Event, p.Tool)
+	if subcommand == "" {
+		return 0, "", ""
+	}
 	return runHook(s.t, s.dir, subcommand, in, "CONCORD_ADDR="+s.url, "CONCORD_TOKEN=",
 		"TMPDIR="+s.tmp, "TMP="+s.tmp, "TEMP="+s.tmp)
 }
 
 func (s *session) read(path string) {
 	s.t.Helper()
-	s.hook("post-tool-use", payload(s.t, "PostToolUse", "Read", map[string]any{
+	s.hook(payload(s.t, "PostToolUse", "Read", map[string]any{
 		"agent_id": s.actor, "tool_input": map[string]any{"file_path": filepath.Join(s.dir, path)},
 	}))
 }
@@ -124,14 +166,19 @@ func (s *session) read(path string) {
 // beforeShell and afterShell are the hooks around one shell command.
 func (s *session) beforeShell(id string) {
 	s.t.Helper()
-	s.hook("pre-tool-use", payload(s.t, "PreToolUse", "Bash", map[string]any{"agent_id": s.actor, "tool_use_id": id}))
+	s.hook(payload(s.t, "PreToolUse", "Bash", map[string]any{"agent_id": s.actor, "tool_use_id": id}))
 }
 
 func (s *session) afterShell(id string) {
 	s.t.Helper()
-	s.hook("post-tool-use", payload(s.t, "PostToolUseFailure", "Bash", map[string]any{
+	s.hook(payload(s.t, "PostToolUseFailure", "Bash", map[string]any{
 		"agent_id": s.actor, "tool_use_id": id, "hook_event_name": "PostToolUse",
 	}))
+}
+
+func (s *session) afterFailedShell(id string) {
+	s.t.Helper()
+	s.hook(payload(s.t, "PostToolUseFailure", "Bash", map[string]any{"agent_id": s.actor, "tool_use_id": id}))
 }
 
 func (s *session) shell(command func()) {
@@ -144,7 +191,7 @@ func (s *session) shell(command func()) {
 // wantEdit asserts whether the pre-edit check lets the actor edit path.
 func (s *session) wantEdit(path string, allowed bool) {
 	s.t.Helper()
-	code, stdout, stderr := s.hook("pre-tool-use", payload(s.t, "PreToolUse", "Bash", map[string]any{
+	code, stdout, stderr := s.hook(payload(s.t, "PreToolUse", "Bash", map[string]any{
 		"agent_id": s.actor, "tool_name": "Edit",
 		"tool_input": map[string]any{"file_path": filepath.Join(s.dir, path)},
 	}))
@@ -245,6 +292,93 @@ func TestShellWritesAdvanceOnlyACurrentActor(t *testing.T) {
 			s.dir = other.dir
 			s.write("human.go", "human\n")
 			s.afterShell("toolu_1")
+			s.wantEdit("human.go", false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tc(newSession(t, url))
+		})
+	}
+}
+
+// TestOwnShellWritesDoNotBlock covers the shell writes the sweep used to miss
+// (issue #22), and the foreign changes that must keep blocking.
+func TestOwnShellWritesDoNotBlock(t *testing.T) {
+	url := startDaemon(t)
+	for name, tc := range map[string]func(s *session){
+		"a file created in a new directory": func(s *session) {
+			s.shell(func() { s.write("new/deep/x.go", "x\n") })
+			s.wantEdit("new/deep/x.go", true)
+		},
+		"a human's file in an untracked directory": func(s *session) {
+			s.write("new/human.go", "human\n")
+			s.shell(func() { s.write("new/x.go", "x\n") })
+			s.wantEdit("new/x.go", true)
+			s.wantEdit("new/human.go", false)
+		},
+		"an ignored file": func(s *session) {
+			s.write(".gitignore", "out/\n")
+			s.shell(func() { s.write("out/x.go", "x\n") })
+			s.wantEdit("out/x.go", false)
+		},
+		"recreating a file its command deleted": func(s *session) {
+			s.read("foo.go")
+			s.shell(func() { s.remove("foo.go") })
+			s.wantEdit("foo.go", true)
+			s.write("foo.go", "human\n")
+			s.wantEdit("foo.go", false)
+		},
+		"recreating a file its command deleted and committed": func(s *session) {
+			s.read("foo.go")
+			s.shell(func() { s.remove("foo.go"); s.commit() })
+			s.wantEdit("foo.go", true)
+		},
+		"recreating an untracked file its command deleted": func(s *session) {
+			s.write("new.go", "x\n")
+			s.read("new.go")
+			s.shell(func() { s.remove("new.go") })
+			s.wantEdit("new.go", true)
+		},
+		"a rename": func(s *session) {
+			s.read("foo.go")
+			s.shell(func() { s.git("mv", "foo.go", "with space.go") })
+			s.wantEdit("foo.go", true)
+			s.wantEdit("with space.go", true)
+		},
+		"a file someone else deleted": func(s *session) {
+			s.read("foo.go")
+			s.remove("foo.go")
+			s.shell(func() { s.write("bar.go", "x\n") })
+			s.wantEdit("foo.go", false)
+		},
+		"a file someone else changed before the command deleted it": func(s *session) {
+			s.read("foo.go")
+			s.write("foo.go", "human\n")
+			s.shell(func() { s.remove("foo.go") })
+			s.wantEdit("foo.go", false)
+		},
+		"a command that exits non-zero": func(s *session) {
+			s.read("foo.go")
+			s.beforeShell("toolu_1")
+			s.write("foo.go", "v2\n")
+			s.afterFailedShell("toolu_1")
+			s.wantEdit("foo.go", true)
+		},
+		"overlapping commands": func(s *session) {
+			s.beforeShell("toolu_1")
+			s.write("one.go", "1\n")
+			s.beforeShell("toolu_2")
+			s.write("two.go", "2\n")
+			s.afterShell("toolu_1")
+			s.afterShell("toolu_2")
+			s.wantEdit("one.go", true)
+			s.wantEdit("two.go", true)
+		},
+		"the snapshot of a command that never ran is not reused": func(s *session) {
+			s.beforeShell("denied")
+			s.write("human.go", "human\n")
+			s.afterShell("toolu_2") // its own snapshot failed
 			s.wantEdit("human.go", false)
 		},
 	} {

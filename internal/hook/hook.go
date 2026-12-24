@@ -5,8 +5,6 @@ package hook
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"regexp"
 	"slices"
 	"sort"
@@ -30,6 +28,7 @@ type Input struct {
 	SessionID string    `json:"session_id"`
 	AgentID   string    `json:"agent_id"`
 	ToolName  string    `json:"tool_name"`
+	ToolUseID string    `json:"tool_use_id"`
 	ToolInput ToolInput `json:"tool_input"`
 	// Prompt carries a subagent's delegation prompt on SubagentStart. Its exact
 	// field name is unverified against the SubagentStart schema (see T09b note).
@@ -139,13 +138,12 @@ func ExtractPredictedPaths(prompt string) []string {
 	return out
 }
 
-// SnapshotName is the base filename of the per-actor shell snapshot: the
-// before-command dirty-file hashes the reconcile sweep diffs against. It is
-// derived from a hash of the actor id so any actor id yields one stable,
-// filesystem-safe name with no separators.
-func SnapshotName(actor string) string {
-	sum := sha256.Sum256([]byte(actor))
-	return "concord-shell-" + hex.EncodeToString(sum[:]) + ".json"
+// SnapshotName is the base filename of one shell command's before-snapshot. It
+// is keyed on the tool call as well as the actor, so overlapping commands keep
+// separate snapshots and one left by a command that never ran is not picked up.
+// Hashing yields a filesystem-safe name for any id.
+func SnapshotName(actor, toolUseID string) string {
+	return "concord-shell-" + hashing.Hash([]byte(actor+"\x00"+toolUseID)) + ".json"
 }
 
 // UnknownHash stands for a file that existed but was not hashed. It equals no
@@ -155,7 +153,7 @@ const UnknownHash = "?"
 // Rewrite is one file a shell command changed, as reported to the daemon.
 type Rewrite struct {
 	Path    string
-	NewHash string
+	NewHash string // "" when the command deleted the file
 	// PriorHashes are the forms the file may have had just before the command;
 	// the daemon advances only an actor whose read-hash is one of them.
 	PriorHashes []string
