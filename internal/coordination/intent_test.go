@@ -37,7 +37,7 @@ func TestIntentWrittenDuringEvictionIsReturnedByNextQuery(t *testing.T) {
 				armed, read bool
 				written     bool
 			)
-			addr := test.StartProxy(t, dragonflyAddr, func(chunk []byte) {
+			proxy := test.StartProxy(t, dragonflyAddr, func(chunk []byte) {
 				mu.Lock()
 				defer mu.Unlock()
 				switch {
@@ -49,7 +49,7 @@ func TestIntentWrittenDuringEvictionIsReturnedByNextQuery(t *testing.T) {
 					read = true
 				}
 			})
-			rs := store.NewRedisStore(addr, time.Second)
+			rs := store.NewRedisStore(proxy.Addr, time.Second)
 			t.Cleanup(func() { _ = rs.Close() })
 			events := &captureEmitter{}
 			mux := http.NewServeMux()
