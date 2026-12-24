@@ -2,6 +2,7 @@ package stream_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,5 +59,27 @@ func TestNATSDownIsDroppedNotFatal(t *testing.T) {
 	mu.Unlock()
 	if d == 0 {
 		t.Fatal("no events dropped with NATS down; best-effort drop accounting failed")
+	}
+}
+
+// TestCloseReturnsPromptlyWithNATSHung closes a Publisher while its client is
+// waiting on a server that accepts the connection and never answers.
+func TestCloseReturnsPromptlyWithNATSHung(t *testing.T) {
+	proxy := test.StartProxy(t, strings.TrimPrefix(test.StartNATS(t), "nats://"), nil)
+	pub, err := stream.Connect(context.Background(), "nats://"+proxy.Addr)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	proxy.Silence()
+	select {
+	case <-proxy.Accepted: // the client is now inside a reconnect attempt
+	case <-time.After(10 * time.Second):
+		t.Fatal("client never tried to reconnect")
+	}
+
+	start := time.Now()
+	_ = pub.Close()
+	if took := time.Since(start); took > 1500*time.Millisecond {
+		t.Fatalf("Close took %s with NATS hung", took)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -47,8 +48,7 @@ type StoreOption func(*RedisStore)
 // path. The callback runs SYNCHRONOUSLY inside ListIntents — i.e. on the
 // QueryIntent RPC path and the metrics-scrape path — so it MUST NOT block: it
 // would otherwise put telemetry on the coordination latency path, which ADR-0009
-// forbids. A rare concurrent double-eviction may invoke it twice for one record
-// (acceptable for an advisory-layer signal — ADR-0009).
+// forbids.
 func WithExpiryObserver(f func(actorID string)) StoreOption {
 	return func(s *RedisStore) { s.onExpire = f }
 }
@@ -125,8 +125,8 @@ func actualKey(actorID string) string { return "intent:" + actorID + ":actual" }
 
 var _ IntentStore = (*RedisStore)(nil)
 
-// PutPredicted stores the predicted footprint (replacing any prior one) and
-// refreshes the silence timer on both the predicted doc and the actual set.
+// PutPredicted stores the predicted footprint and clears the actual one, so a
+// re-registered actor's earlier paths never show up as divergence.
 func (s *RedisStore) PutPredicted(ctx context.Context, actorID, intentText string, predictedPaths []string) error {
 	b, err := json.Marshal(IntentRecord{ActorID: actorID, IntentText: intentText, PredictedPaths: predictedPaths})
 	if err != nil {
@@ -134,7 +134,7 @@ func (s *RedisStore) PutPredicted(ctx context.Context, actorID, intentText strin
 	}
 	pipe := s.client.TxPipeline()
 	pipe.Set(ctx, intentKey(actorID), b, s.intentTTL)
-	pipe.Expire(ctx, actualKey(actorID), s.intentTTL) // no-op if the actor has no actual set yet
+	pipe.Del(ctx, actualKey(actorID))
 	pipe.SAdd(ctx, intentSetKey, actorID)
 	_, err = pipe.Exec(ctx)
 	return err
@@ -179,32 +179,67 @@ func (s *RedisStore) ListIntents(ctx context.Context) ([]IntentRecord, error) {
 	out := make([]IntentRecord, 0, len(ids))
 	var expired []string
 	for i, id := range ids {
-		rec := IntentRecord{ActorID: id}
-		if raw, err := gets[i].Result(); err == nil {
-			_ = json.Unmarshal([]byte(raw), &rec)
-		} else if !errors.Is(err, redis.Nil) {
-			return nil, err
+		var rec IntentRecord
+		raw, err := gets[i].Bytes()
+		noPredicted := errors.Is(err, redis.Nil)
+		if err != nil && !noPredicted {
+			return nil, fmt.Errorf("read predicted footprint of %q: %w", id, err)
+		}
+		if !noPredicted {
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				return nil, fmt.Errorf("decode predicted footprint of %q: %w", id, err)
+			}
+		}
+		// Exec reports only the first failed command, and a missing predicted doc
+		// counts as one, so each reply is checked here.
+		actual, err := actuals[i].Result()
+		if err != nil {
+			return nil, fmt.Errorf("read actual footprint of %q: %w", id, err)
 		}
 		rec.ActorID = id
-		rec.ActualPaths = actuals[i].Val()
-		if len(rec.PredictedPaths) == 0 && len(rec.ActualPaths) == 0 && rec.IntentText == "" {
+		rec.ActualPaths = actual
+		if noPredicted && len(actual) == 0 { // a stored set is never empty
 			// Both keys have expired; evict the stale id from the active set so it
 			// does not accumulate and get re-scanned on every query. Self-healing
 			// on the read path, in the spirit of the no-reaper design (ADR-0002):
-			// Redis expiry clears the records, this clears the index. A touch that
-			// races the eviction simply re-adds the id (every write SADDs it).
+			// Redis expiry clears the records, this clears the index.
 			expired = append(expired, id)
 			continue
 		}
 		out = append(out, rec)
 	}
 	if len(expired) > 0 {
-		s.client.SRem(ctx, intentSetKey, expired)
+		evicted, err := s.evictExpired(ctx, expired)
+		if err != nil {
+			return nil, err
+		}
 		if s.onExpire != nil {
-			for _, id := range expired {
+			for _, id := range evicted {
 				s.onExpire(id)
 			}
 		}
 	}
 	return out, nil
+}
+
+// evictScript drops ids from the active set (KEYS[1]) and returns those it
+// removed. It re-checks both of an id's record keys inside the script because a
+// write may have landed since the caller read them as expired.
+var evictScript = redis.NewScript(`
+local evicted = {}
+for i, id in ipairs(ARGV) do
+	if redis.call('EXISTS', KEYS[2*i], KEYS[2*i+1]) == 0 and redis.call('SREM', KEYS[1], id) == 1 then
+		evicted[#evicted+1] = id
+	end
+end
+return evicted`)
+
+func (s *RedisStore) evictExpired(ctx context.Context, ids []string) ([]string, error) {
+	keys := []string{intentSetKey}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		keys = append(keys, intentKey(id), actualKey(id))
+		args[i] = id
+	}
+	return evictScript.Run(ctx, s.client, keys, args...).StringSlice()
 }

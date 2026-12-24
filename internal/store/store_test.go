@@ -69,3 +69,40 @@ func contains(xs []string, want string) bool {
 	}
 	return false
 }
+
+// TestListIntentsReportsUnreadableRecords damages one stored record at a time
+// (not reachable through the RPC seam) and requires the read to fail instead of
+// treating the record as expired or returning it half-read.
+func TestListIntentsReportsUnreadableRecords(t *testing.T) {
+	ctx := context.Background()
+	addr := test.StartDragonfly(t)
+	const actor = "damaged-actor"
+	damage := map[string]string{
+		"actual paths of the wrong type": actualKey(actor),
+		"corrupt predicted doc":          intentKey(actor),
+	}
+	for name, key := range damage {
+		t.Run(name, func(t *testing.T) {
+			var expired []string
+			rs := NewRedisStore(addr, time.Minute, WithExpiryObserver(func(id string) { expired = append(expired, id) }))
+			t.Cleanup(func() { _ = rs.Close() })
+			if err := rs.client.FlushAll(ctx).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rs.client.SAdd(ctx, intentSetKey, actor).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rs.client.Set(ctx, key, "not json", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+
+			recs, err := rs.ListIntents(ctx)
+			if err == nil {
+				t.Fatalf("ListIntents = %+v, nil error; want the read failure reported", recs)
+			}
+			if len(expired) != 0 {
+				t.Fatalf("read failure reported as expiry of %v", expired)
+			}
+		})
+	}
+}
