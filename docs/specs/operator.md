@@ -77,7 +77,7 @@ status:
   endpoint: string
   readyReplicas: int32
 ```
-Printer columns: Ready, Replicas, Endpoint, Age. Validation via kubebuilder markers and CEL. **Deferred fields:** `ingress` (needs the ALB controller — piece #5), ServiceMonitor (needs Prometheus Operator CRDs — piece #6/#7), NATS events URL (observability). Fixed, not fields: ports (rpc 8080, metrics 9464, redis 6379), metrics on, NetworkPolicy on.
+Printer columns: Ready, Replicas, Endpoint, Age. Validation via kubebuilder markers and CEL. `metadata.name` must start with a letter, hold no dot, and be at most 42 characters: Services need a DNS label, and the StatefulSet controller labels the pod `<cr>-dragonfly-<hash>` (10 + 1 + up to 10 more characters, limit 63). **Deferred fields:** `ingress` (needs the ALB controller — piece #5), ServiceMonitor (needs Prometheus Operator CRDs — piece #6/#7), NATS events URL (observability). Fixed, not fields: ports (rpc 8080, metrics 9464, redis 6379), metrics on, NetworkPolicy on.
 
 **Builders.** Pure functions `TeamCoordinator → typed object` per child, using the chart's labels (`app.kubernetes.io/{name,instance,component,managed-by}`; `instance` = CR name). Selectors use only `instance`+`component` and never change. The concord pod template carries an annotation with a SHA-256 of the token value so a token change rolls the pods.
 
@@ -105,7 +105,7 @@ Printer columns: Ready, Replicas, Endpoint, Age. Validation via kubebuilder mark
 - generated token is stable across reconciles; deleting it → a new one and a changed pod-template hash.
 - `secretRef` set → no generated Secret, Deployment references the given Secret; missing → `Ready=False/SecretNotFound` and no Deployment.
 - status: with Deployment/StatefulSet status patched to ready (envtest has no kubelet), `Ready=True`, `endpoint`, `readyReplicas`, `observedGeneration`.
-- validation: replicas 0 and an edit to `dataStore.persistence` are rejected by the apiserver.
+- validation: replicas 0, an edit to `dataStore.persistence`, and a name that cannot prefix the children are rejected by the apiserver; the longest accepted name (42) reconciles every child.
 - envtest runs no garbage collector, so deletion is asserted as ownerReferences here and as real removal on kind.
 
 **Parity test (Go, CI):** render the concord chart (`helm template` with values equivalent to a sample CR) and compare key fields with the builders' output — images, ports, env names, probe paths, NetworkPolicy selector/from-labels. Skips if `helm` is absent locally; CI has it.
