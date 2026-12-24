@@ -215,7 +215,7 @@ kubectl get secret acme-token -o jsonpath='{.data.token}' | base64 -d   # -> CON
 ```
 
 The token Secret `<cr>-token` is generated once; set `spec.auth.secretRef` to
-use your own. Rotating a `secretRef` Secret does not roll the pods (the operator does not watch it); run `kubectl rollout restart deployment/<cr>-concord` afterwards. Deleting `<cr>-token` regenerates it and rolls the pods automatically. Deleting the CR removes the whole unit through owner-reference
+use your own. The operator rechecks a `secretRef` Secret every minute, so rotating it, or creating a missing one, takes effect within about a minute. A `TeamCoordinator` name must start with a letter, contain only lowercase letters, digits and `-`, and be at most 42 characters. Deleting `<cr>-token` regenerates it and rolls the pods automatically. Deleting the CR removes the whole unit through owner-reference
 garbage collection.
 
 ## Scope
