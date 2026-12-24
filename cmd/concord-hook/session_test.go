@@ -571,7 +571,7 @@ func TestDelegationRegistersPredictedFootprint(t *testing.T) {
 			s.wantIntent("a", "first")
 			s.wantIntent("b", "second")
 		},
-		"subagents that start at once each claim one delegation": func(s *session) {
+		"subagents that start at once each take one delegation": func(s *session) {
 			agents := []string{"a", "b", "c", "d"}
 			for _, a := range agents {
 				s.delegate("p1", "toolu_"+a, "Explore", "task "+a)
@@ -605,6 +605,25 @@ func TestDelegationRegistersPredictedFootprint(t *testing.T) {
 			s.delegate("p2", "toolu_2", "Explore", "approved")
 			s.startSubagent("p2", "a", "Explore")
 			s.wantIntent("a", "approved")
+		},
+		"an expired delegation is deleted by the next hook of any tool": func(s *session) {
+			s.delegate("p1", "toolu_1", "Explore", "secret")
+			files, _ := filepath.Glob(filepath.Join(s.tmp, "concord-delegation-*"))
+			if len(files) != 1 {
+				s.t.Fatalf("%d stash files, want 1", len(files))
+			}
+			s.read("foo.go")
+			if _, err := os.Stat(files[0]); err != nil {
+				s.t.Error("a fresh delegation was deleted")
+			}
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(files[0], old, old); err != nil {
+				s.t.Fatal(err)
+			}
+			s.read("foo.go")
+			if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
+				s.t.Errorf("expired prompt still on disk (stat: %v)", err)
+			}
 		},
 		"a denied delegation ages out": func(s *session) {
 			s.delegate("p1", "toolu_1", "Explore", "denied")

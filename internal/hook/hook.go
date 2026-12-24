@@ -81,7 +81,7 @@ func IsShellTool(name string) bool { return shellTools[name] }
 func IsDelegation(name string) bool { return name == "Agent" || name == "Task" }
 
 // DelegationPrefix is the base-filename prefix under which delegation prompts
-// wait to be claimed by the subagent they start. PreToolUse knows the prompt but
+// wait for the subagent they start. PreToolUse knows the prompt but
 // not the agent id, SubagentStart the reverse; session, user prompt and agent
 // type are what both carry.
 func (i Input) DelegationPrefix() string {
