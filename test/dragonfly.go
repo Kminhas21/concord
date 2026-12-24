@@ -18,7 +18,10 @@ const dragonflyImage = "docker.dragonflydb.io/dragonflydb/dragonfly:latest"
 func StartDragonflyCtx(ctx context.Context) (addr string, terminate func(), err error) {
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        dragonflyImage,
+			Image: dragonflyImage,
+			// Dragonfly wants 256MiB per thread and defaults to one per core, so a
+			// many-core machine running packages in parallel would run out of memory.
+			Cmd:          []string{"--proactor_threads=2", "--maxmemory=512mb"},
 			ExposedPorts: []string{"6379/tcp"},
 			WaitingFor:   wait.ForListeningPort("6379/tcp"),
 		},

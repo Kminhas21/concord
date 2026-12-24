@@ -2,7 +2,7 @@ SHELL := bash
 GOBIN := $(shell go env GOPATH)/bin
 export PATH := $(GOBIN):$(PATH)
 
-.PHONY: setup generate envtest-assets build test gate fmt obs-smoke obs-up obs-down image chart-lint chart-test operator-test
+.PHONY: setup generate envtest-assets build test gate fmt fmt-check obs-smoke obs-up obs-down image chart-lint chart-test operator-test
 
 # CHART is the concord coordination-unit Helm chart; OPERATOR_CHART installs the
 # TeamCoordinator operator.
@@ -14,11 +14,12 @@ OPERATOR_CHART ?= deploy/helm/concord-operator
 # pulled); GoReleaser publishes the real multi-arch image to GHCR on a tag.
 IMAGE ?= ghcr.io/kminhas21/concord:dev
 
-# One-time install of the protobuf/Connect codegen tools.
+# One-time install of the protobuf/Connect codegen tools (CI uses it too). The
+# versions are pinned to the ones that reproduce the committed gen/.
 setup:
-	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-	go install connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
-	go install github.com/bufbuild/buf/cmd/buf@latest
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+	go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.20.0
+	go install github.com/bufbuild/buf/cmd/buf@v1.72.0
 
 # Pinned tool versions. ENVTEST_K8S_VERSION matches kind v0.33's default node
 # image (Kubernetes 1.37), which `make chart-test` boots.
@@ -43,10 +44,19 @@ build:
 test:
 	go test ./...
 
+# Every hand-written Go tree; gen/ is generated.
+GOFMT_DIRS := api cmd deploy internal test
+
+fmt:
+	gofmt -w $(GOFMT_DIRS)
+
+fmt-check:
+	@files="$$(gofmt -l $(GOFMT_DIRS))" && test -z "$$files" || { echo "gofmt needed in: $$files"; exit 1; }
+
 # The green gate: run before every commit. Requires the Docker daemon (tests
 # boot a real ephemeral Dragonfly).
 gate: generate
-	@test -z "$$(gofmt -l cmd internal test)" || { echo "gofmt needed in:"; gofmt -l cmd internal test; exit 1; }
+	$(MAKE) fmt-check
 	go vet ./...
 	go build ./...
 	go test ./...
@@ -61,7 +71,7 @@ image:
 # (make chart-test) comes in ticket 05.
 #
 # helm-unittest is a one-time plugin install:
-#   helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false
+#   helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
 # (--verify=false is needed on Helm 4; drop it on Helm 3.)
 chart-lint:
 	helm lint $(CHART)
