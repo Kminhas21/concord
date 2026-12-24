@@ -11,7 +11,7 @@ OPERATOR_CHART ?= deploy/helm/concord-operator
 
 # IMAGE is the canonical concord image tag. The local/dev tag is used by the
 # observability stack and the kind chart test (loaded via `kind load`, never
-# pulled); GoReleaser publishes the real multi-arch image to GHCR on a tag.
+# pulled); the release workflow publishes the multi-arch image to GHCR on a tag.
 IMAGE ?= ghcr.io/kminhas21/concord:dev
 
 # One-time install of the protobuf/Connect codegen tools (CI uses it too). The
@@ -67,8 +67,8 @@ image:
 
 # chart-lint: fast chart checks with no cluster — structural lint, kubeconform
 # schema-validation of every rendered manifest against the real Kubernetes API,
-# and helm-unittest template-logic tests. The kind end-to-end test
-# (make chart-test) comes in ticket 05.
+# and helm-unittest template-logic tests. `make chart-test` is the kind
+# end-to-end test.
 #
 # helm-unittest is a one-time plugin install:
 #   helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
