@@ -146,4 +146,23 @@ automated harness checks the same thing (`go test -tags stress ./test/ -v -run T
 
 ## Results
 
-Not recorded yet. The live run is tracked in issue #38.
+### 2026-12-24 — Claude Code 2.1.358, Haiku, Windows 11
+
+Each row is a real multi-turn `claude -p` session in its own scratch git repo, using the hooks
+from `settings.sample.json`, a real daemon and Dragonfly. The human edit was made between two
+turns. "Before" is `main` at `f564157`; "after" is that commit with the fixes for #21 to #37.
+One run per cell, except that most "after" rows also passed on an earlier build.
+
+| Scenario | Before | After |
+|---|---|---|
+| Human edits a file the agent read; agent edits it (§1) | blocked, re-read, succeeded | same |
+| Same, but the agent first runs `gofmt -w` on the file (#21) | **edit allowed** | blocked as stale |
+| Same, but the agent uses `Write` instead of `Edit` | refused by Claude Code itself, before the hook | same |
+| Agent rewrites a file with a command that exits non-zero, then edits it (#22) | **blocked on its own change** | allowed |
+| Subagent is given a prompt that names its file (#23, §3) | **no intent text; own file divergent** | intent and predicted path registered |
+| Two parallel subagents of different types (#23) | not run | each has its own intent |
+| Daemon stopped (#24, §6) | edit proceeds, **warning only in stderr** | edit proceeds, warning shown in the session |
+| Daemon accepts the connection but never answers (#25) | not run live | edit proceeds after about 2s, with the warning |
+
+Not covered by this run: two agents editing one file at the same moment (§2, the check-to-write
+window), the TTL and load scenarios (§7, §8), macOS and Linux, and hosted mode.
