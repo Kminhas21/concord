@@ -206,3 +206,22 @@ func TestCommittedHashes(t *testing.T) {
 		t.Fatalf("CommittedHashes = %v, want %v", got, want)
 	}
 }
+
+func TestCanonicalPath(t *testing.T) {
+	for _, c := range []struct {
+		root, in    string
+		insensitive bool
+		want        string
+	}{
+		{"C:/Work/Repo", `c:\work\repo\Src\A.go`, true, "src/a.go"},
+		{"C:/Work/Repo", "C:/WORK/Repo/src/a.go", true, "src/a.go"},
+		{"C:/Work/Repo", "Src/A.go", true, "src/a.go"},
+		{"C:/Work/Repo", "C:/Work/Repository/A.go", true, "c:/work/repository/a.go"},
+		{"/work/Repo", "/work/Repo/Src/A.go", false, "Src/A.go"},
+		{"/work/Repo", "/work/repo/Src/A.go", false, "/work/repo/Src/A.go"},
+	} {
+		if got := hook.CanonicalPath(c.root, c.in, c.insensitive); got != c.want {
+			t.Errorf("CanonicalPath(%q, %q, %v) = %q, want %q", c.root, c.in, c.insensitive, got, c.want)
+		}
+	}
+}

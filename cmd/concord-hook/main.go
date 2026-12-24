@@ -78,12 +78,11 @@ func repoRoot() string {
 // name the same file (Windows, macOS).
 var caseInsensitiveFS = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
-// canonical is the daemon key for a path: repo-relative, forward-slash, and
-// case-folded on case-insensitive filesystems, so every ingestion point (edit
-// tools' absolute file_path, git status' root-relative paths) agrees on one key
-// for one file.
+// canonical is the daemon key for a path, so every ingestion point (edit tools'
+// absolute file_path, git status' root-relative paths) agrees on one key for one
+// file.
 func canonical(p string) string {
-	return hook.FoldCase(hook.RepoRelative(repoRoot(), p), caseInsensitiveFS)
+	return hook.CanonicalPath(repoRoot(), p, caseInsensitiveFS)
 }
 
 func readInput() (hook.Input, error) {

@@ -117,6 +117,13 @@ func FoldCase(p string, caseInsensitive bool) string {
 	return p
 }
 
+// CanonicalPath is the daemon key for a path: repo-relative, forward-slash, and
+// case-folded on case-insensitive filesystems. Folding comes first: a tool may
+// spell the root's drive letter or directories differently than git does.
+func CanonicalPath(root, p string, caseInsensitive bool) string {
+	return RepoRelative(FoldCase(root, caseInsensitive), FoldCase(p, caseInsensitive))
+}
+
 // pathLikeToken matches whitespace-free tokens that contain a slash — the
 // conservative shape of a repo-relative path in free-text prompts.
 var pathLikeToken = regexp.MustCompile(`[A-Za-z0-9_.\-/]*/[A-Za-z0-9_.\-/]+`)

@@ -388,3 +388,18 @@ func TestOwnShellWritesDoNotBlock(t *testing.T) {
 		})
 	}
 }
+
+// Reading through one spelling of the path and editing through another is one
+// file on Windows and macOS (issue #26).
+func TestPathCasingSharesOneKey(t *testing.T) {
+	if !caseInsensitiveFS {
+		t.Skip("case-sensitive filesystem")
+	}
+	s := newSession(t, startDaemon(t))
+	s.read("foo.go")
+	for _, spell := range []func(string) string{strings.ToLower, strings.ToUpper, filepath.ToSlash} {
+		other := *s
+		other.dir = spell(s.dir)
+		other.wantEdit("foo.go", true)
+	}
+}
