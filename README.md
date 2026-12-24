@@ -10,6 +10,30 @@ agents through two independent layers:
 
 It runs alongside a self-hosted Hindsight instance without being coupled to it.
 
+## Status: working, no further development planned
+
+Claude Code now does most of what the version check was built for. Since 2.1.208
+its own Edit tool
+[handles files that changed after the last read](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior).
+Checked on 2.1.358 with no concord hooks, two runs per case:
+
+| Another writer changed the file, then the agent... | Claude Code alone | With concord |
+|---|---|---|
+| edits the same lines | refused, must re-read | same |
+| overwrites the whole file | refused, must re-read | same |
+| edits different lines | applied; the other change is kept and the agent is told about it | blocked until it re-reads |
+
+So concord's version check adds one stricter rule: re-read before *any* edit to a
+changed file. Neither compares more than one file, so a change that breaks code
+elsewhere is caught by the merged result's compiler and tests, not here. The
+intent registry has no direct equivalent in Claude Code, which offers
+[worktrees, agent teams and messaging](https://code.claude.com/docs/en/agents)
+instead.
+
+For parallel agents, start with a worktree per agent. Use concord if agents must
+share one checkout and you want the stricter rule. Platform pieces 5 to 7 are
+[not planned](docs/PLATFORM-ROADMAP.md).
+
 ## The guarantee
 
 > **No edit-tool call proceeds when the target file's current content hash
