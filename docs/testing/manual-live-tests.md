@@ -104,8 +104,8 @@ agent was stale before the command, so its edit of `foo.go` must still be **bloc
 
 Stop the daemon (Ctrl+C). Ask the agent to edit a file.
 
-**Expect:** the edit proceeds (exit 0) with a stderr warning "version check unavailable" —
-concord never bricks editing. Restart the daemon and confirm protection resumes.
+**Expect:** the edit proceeds (exit 0) and the session shows a warning "version check unavailable,
+edit UNPROTECTED" — concord never bricks editing. Restart the daemon and confirm protection resumes.
 
 ## 7. Long-step TTL (finding G)
 

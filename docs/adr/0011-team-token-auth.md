@@ -19,3 +19,7 @@ The check is a Connect interceptor installed **outermost**, so a rejected call n
 - Traffic is plain HTTP in-cluster; TLS terminates at the ALB (a later piece). The token is only as private as the network path until then.
 - Upgrades, not part of this ADR: **mTLS** between client and daemon for per-client identity, or **OIDC at the ALB** for external callers. Either layers on top without changing the version check.
 - Correctness is untouched: the version check never depended on auth, and the intent registry still never blocks (ADR-0001, ADR-0002).
+
+## Amendment (2026-12-24): the warning goes to the session, not only to stderr
+
+Claude Code shows the stderr of a hook that exits 0 only in debug logs, so the "loud" fail-open was silent in practice (issue #24). Every fail-open of the pre-edit check now also prints one JSON object with a `systemMessage` on stdout, which Claude Code shows to the user. This covers a rejected token, an unreachable or hung daemon, a store failure, a file that cannot be hashed, and unreadable hook input. The object carries no `permissionDecision`: the edit goes through the normal permission flow, exactly as if concord were not installed. Advisory hooks stay silent.
