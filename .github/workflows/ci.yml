@@ -78,7 +78,7 @@ jobs:
 
       - name: gofmt
         if: runner.os == 'Linux'
-        run: test -z "$(gofmt -l cmd internal test)"
+        run: make fmt-check
 
       # Portability: everything must compile and vet cleanly on both OSes.
       - name: Vet and build

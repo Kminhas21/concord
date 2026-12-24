@@ -2,7 +2,7 @@ SHELL := bash
 GOBIN := $(shell go env GOPATH)/bin
 export PATH := $(GOBIN):$(PATH)
 
-.PHONY: setup generate envtest-assets build test gate fmt obs-smoke obs-up obs-down image chart-lint chart-test operator-test
+.PHONY: setup generate envtest-assets build test gate fmt fmt-check obs-smoke obs-up obs-down image chart-lint chart-test operator-test
 
 # CHART is the concord coordination-unit Helm chart; OPERATOR_CHART installs the
 # TeamCoordinator operator.
@@ -44,10 +44,19 @@ build:
 test:
 	go test ./...
 
+# Every hand-written Go tree; gen/ is generated.
+GOFMT_DIRS := api cmd deploy internal test
+
+fmt:
+	gofmt -w $(GOFMT_DIRS)
+
+fmt-check:
+	@files="$$(gofmt -l $(GOFMT_DIRS))" && test -z "$$files" || { echo "gofmt needed in: $$files"; exit 1; }
+
 # The green gate: run before every commit. Requires the Docker daemon (tests
 # boot a real ephemeral Dragonfly).
 gate: generate
-	@test -z "$$(gofmt -l cmd internal test)" || { echo "gofmt needed in:"; gofmt -l cmd internal test; exit 1; }
+	$(MAKE) fmt-check
 	go vet ./...
 	go build ./...
 	go test ./...
