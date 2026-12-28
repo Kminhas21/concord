@@ -1,16 +1,263 @@
 # concord
 
-A standalone Go service, backed by Dragonfly, that coordinates concurrent coding
-agents through two independent layers:
+concord stops AI coding agents from editing a file they have an outdated view of,
+and shows which agent is working on what.
 
-- **The version check** — mandatory, blocking. Stops stale edits. It is the
-  correctness layer.
-- **The intent registry** — advisory, never blocks. Reduces duplicated work by
-  reporting who is already working where.
+It is a small Go service that runs next to [Claude Code](https://code.claude.com/docs).
+Claude Code tells it about every read and edit through
+[hooks](https://code.claude.com/docs/en/hooks), and it blocks an edit when the file
+has changed since that agent last read it.
 
-It runs alongside a self-hosted Hindsight instance without being coupled to it.
+**Contents:**
+[Should you use it?](#should-you-use-it) ·
+[How it works](#how-it-works) ·
+[Quickstart](#quickstart) ·
+[Everyday use](#everyday-use) ·
+[Troubleshooting](#troubleshooting) ·
+[Configuration](#configuration) ·
+[What it guarantees](#what-it-guarantees) ·
+[Dashboard](#dashboard-and-event-feed) ·
+[Kubernetes](#kubernetes) ·
+[Development](#development) ·
+[Project docs](#project-docs) ·
+[License](#license)
 
-## The guarantee
+## Should you use it?
+
+**Status: it works, and no further development is planned.** Claude Code now does
+most of what concord was built for. Since version 2.1.208 its own Edit tool
+[handles files that changed after the last read](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior).
+This is what 2.1.358 did with and without concord, in two runs per case without it:
+
+| Someone else changed the file, then the agent... | Claude Code alone | With concord |
+|---|---|---|
+| edits the same lines | refused, must re-read | same |
+| overwrites the whole file | refused, must re-read | same |
+| edits different lines | applied; the other change is kept and the agent is told about it | blocked until it re-reads |
+
+- **Use concord** if several agents must share one checkout and you want a re-read
+  before *every* edit to a changed file, or a record of who is working on what.
+- **Otherwise, use Claude Code alone.** For parallel agents, start with a
+  [worktree per agent](https://code.claude.com/docs/en/worktrees).
+
+concord compares one file at a time. A change that breaks code in *another* file is
+for your compiler and tests to catch.
+
+## How it works
+
+Say an agent reads `main.go`. You then change that file in your editor, and the
+agent tries to edit it from memory:
+
+```mermaid
+sequenceDiagram
+    participant You as You (any editor)
+    participant Agent as Claude Code
+    participant Concord as concord
+    Agent->>Concord: I read main.go (hash A)
+    You->>You: change main.go (now hash B)
+    Agent->>Concord: may I edit main.go?
+    Concord-->>Agent: No: it changed since you last read it
+    Agent->>Concord: I read main.go again (hash B)
+    Agent->>Concord: may I edit main.go?
+    Concord-->>Agent: Yes
+```
+
+Your editor never talks to concord. Changing the file changes its hash, and that is
+enough. There is nothing to reserve or release, so a crashed agent leaves nothing
+to clean up.
+
+concord does two separate jobs:
+
+- **The version check** blocks stale edits, as above.
+- **The intent registry** records what each agent was asked to do and which files it
+  touched. You or a coordinating agent can query it before handing out work. It only
+  informs and never blocks anything.
+
+### The parts
+
+| Part | What it is |
+|---|---|
+| `concord` | The daemon: one background process per machine that answers "is this edit stale?" |
+| `concord-hook` | A small program that Claude Code runs on each read, edit and shell command. It asks the daemon. |
+| [Dragonfly](https://www.dragonflydb.io/) | A Redis-compatible in-memory database that holds concord's short-lived state. |
+
+<details>
+<summary>What each hook does</summary>
+
+| Hook | Tool | What it does |
+|---|---|---|
+| `PreToolUse` | Edit/Write/MultiEdit/NotebookEdit | `CheckEdit`: blocks a stale edit (exit 2) |
+| `PreToolUse` | Bash/PowerShell | no RPC; snapshots HEAD and the dirty files' hashes, so the sweep can tell what the command wrote |
+| `PreToolUse` | Agent/Task | no RPC; keeps the delegation prompt for `SubagentStart`, whose own input has none |
+| `PostToolUse` | Read | `RecordRead`: records the read-hash (plus `AppendActual` with `CONCORD_RECORD_READS`) |
+| `PostToolUse` | edit tools | `RecordRead` (advance own hash) + `AppendActual` |
+| `PostToolUse`, `PostToolUseFailure` | Bash/PowerShell | `git status` sweep → `ReconcileFileChange` + `AppendActual` for files the command created, changed or deleted; the read-hash advances only if the actor was current on the file just before (ADR-0008) |
+| `SubagentStart` | — | `RegisterPredicted`: the predicted footprint, from the kept delegation prompt |
+
+</details>
+
+## Quickstart
+
+This takes about five minutes on Linux, macOS or Windows. You need:
+
+- [Go](https://go.dev/dl/) 1.26.12 or newer
+- [Docker](https://docs.docker.com/get-docker/), running
+- [Git](https://git-scm.com/)
+- [Claude Code](https://code.claude.com/docs)
+
+Commands work in any shell unless a PowerShell version is shown.
+
+### 1. Install concord
+
+```sh
+git clone https://github.com/Kminhas21/concord.git
+cd concord
+go install ./cmd/concord ./cmd/concord-hook
+```
+
+This puts both programs in Go's `bin` folder, which must be on your `PATH`. Check:
+
+```sh
+concord-hook
+```
+
+You should see `usage: concord-hook <pre-tool-use|post-tool-use|subagent-start>`. If
+the command is not found, add the folder to your `PATH` and open a new terminal. It is
+`bin` inside the path that `go env GOPATH` prints.
+
+### 2. Start Dragonfly
+
+```sh
+docker run -d --name concord-dragonfly --ulimit memlock=-1 -p 127.0.0.1:6379:6379 docker.dragonflydb.io/dragonflydb/dragonfly:latest --proactor_threads=2 --maxmemory=512mb
+```
+
+The last two options keep it small. Without them it uses every CPU core and can need
+gigabytes of memory. `127.0.0.1` keeps it private to your machine, because it has no
+password.
+
+### 3. Start the daemon
+
+```sh
+concord
+```
+
+Leave it running in its own terminal. You should see:
+
+```
+concord: team-token auth OFF (CONCORD_TOKEN unset)
+concord listening on 127.0.0.1:8973 (dragonfly=127.0.0.1:6379, intent_ttl=10m0s)
+```
+
+Auth being off is fine here, since only your machine can reach it. To check that it can
+also reach Dragonfly, open <http://127.0.0.1:8973/readyz>. It should say `ok`.
+
+### 4. Connect Claude Code
+
+Claude Code reads hooks from a settings file:
+
+- **One project:** `.claude/settings.json` in that project
+- **All your projects:** `~/.claude/settings.json`
+
+If the project has no such file yet, copy the sample. Run this from the concord folder,
+with your own project path:
+
+```sh
+mkdir -p /path/to/your-project/.claude
+cp docs/hooks/settings.sample.json /path/to/your-project/.claude/settings.json
+```
+
+```powershell
+# PowerShell
+New-Item -ItemType Directory -Force C:\path\to\your-project\.claude
+Copy-Item docs\hooks\settings.sample.json C:\path\to\your-project\.claude\settings.json
+```
+
+**If the file already exists, do not overwrite it.** Copy the entries under `"hooks"`
+from [the sample](docs/hooks/settings.sample.json) into it. Then start a new Claude Code
+session. The project should be a Git repository, because concord uses Git to see what
+shell commands changed.
+
+### 5. See it work
+
+1. Ask Claude Code: `Read main.go` (any file will do).
+2. In your own editor, add a comment at the end of that file and save.
+3. Ask Claude Code to change a different line, `without re-reading the file`.
+
+The edit is blocked, and Claude re-reads the file and tries again:
+
+```
+concord: main.go changed since you last read it; re-read and retry
+```
+
+Your comment is still there afterwards. If Claude re-reads the file by itself first,
+nothing is blocked. That is also correct.
+
+## Everyday use
+
+**Start and stop.** Press Ctrl+C to stop the daemon. Dragonfly keeps running until you
+stop it. Next time:
+
+```sh
+docker start concord-dragonfly
+concord
+```
+
+**See who is working on a file.** Use paths relative to the project root:
+
+```sh
+curl -sS -H 'Content-Type: application/json' -d '{"paths":["src/main.go"]}' http://127.0.0.1:8973/concord.v1.CoordinationService/QueryIntent
+```
+
+```powershell
+# PowerShell
+Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"paths":["src/main.go"]}' http://127.0.0.1:8973/concord.v1.CoordinationService/QueryIntent | ConvertTo-Json -Depth 5
+```
+
+Each match is one agent. `pathOverlap` means it works on a file you asked about, and
+`divergentPaths` are files it touched beyond what its task named. A normal session has no
+such task, so all its files are listed there. Records expire after 10 minutes without
+activity. To have a coordinating agent run this before it delegates work, see
+[the orchestrator guide](docs/hooks/orchestrator-query.md).
+
+**Update.** Run `git pull` and `go install ./cmd/concord ./cmd/concord-hook`, restart the
+daemon, and copy the hook settings again. Always update both programs together. This
+matters most when coming from v0.1.0, which had a bug that could hide someone else's
+change (ADR-0008).
+
+**Remove.** Delete concord's entries from your Claude Code settings, stop the daemon, and
+run `docker rm -f -v concord-dragonfly`.
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| `concord-hook: command not found` | Go's `bin` folder is not on the `PATH` that Claude Code sees. Fix step 1, then restart Claude Code from a new terminal. |
+| `version check unavailable, edit UNPROTECTED` | The hook cannot reach the daemon, so the edit went through unchecked. Start `concord`, and check that `/readyz` says `ok`. |
+| `/readyz` does not say `ok` | The daemon cannot reach Dragonfly. Run `docker start concord-dragonfly`. |
+| `port is already allocated` in step 2 | Something else uses port 6379. Use `-p 127.0.0.1:6380:6379`, and set `CONCORD_DRAGONFLY_ADDR=127.0.0.1:6380` for the daemon. |
+| Edits are never blocked | Run `/hooks` in Claude Code to check that the hooks are loaded, and start a new session after changing settings. |
+| Claude is blocked on a file that only its own shell command changed | Is the project a Git repository? Without Git, concord cannot tell who made the change. Re-reading the file always clears the block. |
+
+## Configuration
+
+Everything has a working default. Set these as environment variables, for the daemon in
+the terminal that runs it and for the hook in the terminal that runs Claude Code.
+
+| Variable | Read by | Default | Meaning |
+|---|---|---|---|
+| `CONCORD_ADDR` | daemon, hook | `127.0.0.1:8973` | Daemon: listen address. Hook: daemon address, as `host:port` or a full URL. Set `CONCORD_TOKEN` before you listen beyond your own machine. |
+| `CONCORD_TOKEN` | daemon, hook | unset | Team token (ADR-0011). The daemon requires it on every call; the hook sends it. Empty means no authentication. |
+| `CONCORD_DRAGONFLY_ADDR` | daemon | `127.0.0.1:6379` | Dragonfly address. |
+| `CONCORD_INTENT_TTL` | daemon | `600s` | How long an intent record lives without activity. |
+| `CONCORD_RECORD_READS` | hook | unset | Set to `1`, `true`, `yes` or `on` to also record which files an agent *read*. |
+| `CONCORD_METRICS_ADDR` | daemon | unset | Address for Prometheus `/metrics` (e.g. `:9464`). Empty turns metrics off. |
+| `CONCORD_NATS_URL` | daemon, event-web | unset | NATS JetStream URL for the event feed. Empty turns events off in the daemon; `event-web` requires it. |
+| `CONCORD_EVENTWEB_ADDR` | event-web | `:8081` | Listen address of the event feed. |
+| `CONCORD_EVENTWEB_BUFFER` | event-web | `200` | How many recent events a newly opened page shows. |
+
+`concord-operator` takes command-line flags instead (`concord-operator --help`).
+
+## What it guarantees
 
 > **No edit-tool call proceeds when the target file's current content hash
 > differs from the hash the acting holder recorded at its last read of it.**
@@ -18,250 +265,96 @@ It runs alongside a self-hosted Hindsight instance without being coupled to it.
 > best-effort so a subsequent edit-tool call sees the true current hash; a write
 > that no concord hook ever observes is outside the guarantee.
 
-The version check requires no cooperation from other writers. Your own editor
-calls no hook, but it changes the file's hash — so an agent editing against your
-uncommitted change is still caught. It holds no leases, TTLs, or fencing tokens,
-and needs no liveness detection or reaper.
+A *holder* is an agent that has read the file. The limits:
 
-**Availability (honest scope): the version check fails *open*.** When the daemon
-is unreachable or does not answer within two seconds, its store fails, or the
-hook cannot hash the target file, the `PreToolUse` hook exits 0 and the edit
-proceeds — concord never bricks editing when its own machinery is down. In team
-mode a rejected team token also fails open. Each time, the session shows a
-warning that the edit was `UNPROTECTED` (ADR-0011). So "mandatory" means
-*enforced whenever the daemon is reachable and the client is authorized*, not
-*enforced unconditionally*. Keep the daemon running for the guarantee to hold; a crashed daemon degrades to no protection, not to a
-block.
+- **If concord is down, edits go through.** When the daemon is unreachable or takes
+  longer than two seconds, its store fails, the file cannot be read, or the team token is
+  rejected, concord lets the edit proceed and shows an `UNPROTECTED` warning in the
+  session. A broken helper should not stop your work (ADR-0011).
+- **Two edits at the same instant can both pass.** There is a short gap between the check
+  and the write. concord makes it small but does not close it.
+- **Only edit tools are checked.** An agent can still overwrite a file with a shell command.
+- **Shell changes outside a Git repository are not tracked.**
 
-## A note on Dragonfly
+Out of scope by design: reserving files, blocking because two agents have similar goals,
+and long-term memory.
 
-Dragonfly is chosen for **access shape, not scale**. The state is ephemeral,
-written at a high rate, and needs atomic set appends plus fast expiry — a
-Redis-compatible in-memory store fits it well. (Path tokens are matched in the
-daemon, not in the store.) The live keyspace is tiny
-(~12KB at the observed peak of 6 concurrent subagents; ~120KB with 10× headroom;
-see [docs/budgets.md](docs/budgets.md)). Nothing here needs Dragonfly's scale;
-the choice is about fit.
+## Dashboard and event feed
 
-## How it works
-
-concord runs as one long-lived local daemon. Claude Code invokes the thin
-`concord-hook` client at hook points, and the client calls the daemon over RPC:
-
-| Hook | Tool | What it does |
-|---|---|---|
-| `PreToolUse` | Edit/Write/MultiEdit/NotebookEdit | `CheckEdit` — blocks a stale edit (exit 2) |
-| `PreToolUse` | Bash/PowerShell | no RPC; snapshots HEAD and the dirty files' hashes, so the sweep can tell what the command wrote |
-| `PreToolUse` | Agent/Task | no RPC; keeps the delegation prompt for `SubagentStart`, whose own input has none |
-| `PostToolUse` | Read | `RecordRead` — records the read-hash (plus `AppendActual` with `CONCORD_RECORD_READS`) |
-| `PostToolUse` | edit tools | `RecordRead` (advance own hash) + `AppendActual` |
-| `PostToolUse`, `PostToolUseFailure` | Bash/PowerShell | `git status` sweep → `ReconcileFileChange` + `AppendActual` for files the command created, changed or deleted; the read-hash advances only if the actor was current on the file just before (ADR-0008) |
-| `SubagentStart` | — | `RegisterPredicted` — the predicted footprint, from the kept delegation prompt |
-
-The intent **read** path is not a hook: the orchestrator calls `QueryIntent`
-before delegating and folds the answer into the delegation prompt (see
-[docs/hooks/orchestrator-query.md](docs/hooks/orchestrator-query.md) and ADR-0005).
-
-## Quickstart
-
-Prerequisites: Go 1.26+, a running Docker daemon (tests boot a real ephemeral
-Dragonfly), and a Dragonfly instance for the daemon itself.
+Optional. This starts a complete demo in Docker, with metrics and a live list of every
+decision concord makes. It needs `make`, and ports 3000, 4222, 6379, 8080, 8081, 9090 and
+9464 must be free, so stop the quickstart's Dragonfly first
+(`docker stop concord-dragonfly`). Grafana can take a minute to start.
 
 ```sh
-# One-time: install the protobuf/Connect codegen tools.
-make setup
-
-# Generate code and run the green gate (build, vet, tests).
-make gate
-
-# Run a Dragonfly for the daemon.
-docker run -d -p 6379:6379 docker.dragonflydb.io/dragonflydb/dragonfly:latest
-
-# Build and run the daemon.
-go build -o bin/concord ./cmd/concord
-go build -o bin/concord-hook ./cmd/concord-hook
-CONCORD_DRAGONFLY_ADDR=127.0.0.1:6379 ./bin/concord
+make obs-up      # start
+make obs-down    # stop, and delete its data
 ```
 
-Then wire the hooks: put `concord-hook` on your `PATH` and merge
-[docs/hooks/settings.sample.json](docs/hooks/settings.sample.json) into your
-Claude Code settings. The daemon stops cleanly on Ctrl+C / SIGTERM.
+| Address | What you get |
+|---|---|
+| <http://localhost:3000> | Grafana (`admin` / `admin`): blocked and allowed edits, overlaps, response times |
+| <http://localhost:8081> | Live event feed, filterable by agent, event type or path |
+| <http://localhost:9090> | Prometheus |
 
-### Upgrading from v0.1.0
+This stack has its own daemon, on port 8080. To watch your real sessions, start Claude
+Code with `CONCORD_ADDR=127.0.0.1:8080`. Metrics and events never slow down or block an
+edit. Details: [docs/specs/observability.md](docs/specs/observability.md).
 
-- **Copy the hook settings again** from
-  [docs/hooks/settings.sample.json](docs/hooks/settings.sample.json). It has new
-  entries (`PreToolUse` on `Agent`, `PostToolUseFailure`) and a timeout on every
-  hook. Without them, predicted footprints are not registered and the writes of a
-  failed shell command are not reconciled.
-- **Update `concord` and `concord-hook` together.** If either one is old, a shell
-  command can still advance a read-hash past a change the actor never read
-  (ADR-0008).
+## Kubernetes
 
-### Releases
+Optional, for giving a team a shared concord. There is a Helm chart for one team, and an
+operator that creates a separate unit for each team. See
+**[docs/kubernetes.md](docs/kubernetes.md)**.
 
-Pushing a version tag publishes cross-compiled binaries (linux/macOS/windows,
-amd64/arm64) to GitHub Releases via GoReleaser, and the multi-arch `concord` and
-`concord-operator` images to GHCR via buildx. Nothing is published unless all of
-CI passes on the tagged commit and the tag is `v` + the `appVersion` of both
-charts. To cut one: `git tag v0.2.0 && git push origin v0.2.0`.
+The container images are first published with v0.2.0. Until that release exists, build
+them yourself as that page shows.
 
-### Configuration
+## Development
 
-| Env var | Read by | Default | Meaning |
-|---|---|---|---|
-| `CONCORD_ADDR` | daemon, hook | `127.0.0.1:8973` | Daemon: listen address. Hook: daemon address, as `host:port` or a full URL. The default is loopback, for solo/local mode; hosted mode binds a network address (`:8080` in the charts, ADR-0010). Set `CONCORD_TOKEN` before you listen beyond loopback. |
-| `CONCORD_TOKEN` | daemon, hook | unset | Team token (ADR-0011). Daemon: every RPC must carry it. Hook: sent with every RPC. Empty means no authentication. |
-| `CONCORD_DRAGONFLY_ADDR` | daemon | `127.0.0.1:6379` | Dragonfly address. |
-| `CONCORD_INTENT_TTL` | daemon | `600s` | Silence window before an untouched intent record expires. |
-| `CONCORD_METRICS_ADDR` | daemon | unset | Address to serve the Prometheus `/metrics` endpoint on (e.g. `:9464`). Empty disables telemetry entirely; coordination is unchanged. |
-| `CONCORD_NATS_URL` | daemon, event-web | unset | NATS JetStream URL for domain events. Daemon: empty disables emission; coordination is unchanged. `event-web`: required. |
-| `CONCORD_EVENTWEB_ADDR` | event-web | `:8081` | Listen address of the event feed. |
-| `CONCORD_EVENTWEB_BUFFER` | event-web | `200` | How many recent events the feed keeps for a newly opened page. |
-| `CONCORD_RECORD_READS` | hook | unset | Set to `1`, `true`, `yes` or `on` to also record *read* footprint — the opt-in for exploration dedup. Off by default. |
+You need Go, Docker and `make` (on Windows, use Git Bash). The tests start a real
+Dragonfly in Docker.
 
-`concord-operator` takes command-line flags instead (`concord-operator --help`).
-
-## Observability
-
-concord instruments the daemon with OpenTelemetry and ships a local stack —
-Prometheus + a provisioned Grafana dashboard — so you can *see* coordination
-happen. Everything is wired from files in `deploy/observability/`
-(dashboards-, datasource-, and scrape-config-as-code); no manual clicking.
-
-```bash
-# Bring the whole stack up (builds the image; starts Dragonfly, NATS,
-# Prometheus, Grafana, and event-web).
-make obs-up
-#   Grafana:    http://localhost:3000  (admin / admin) — "concord — coordination overview"
-#   Event feed: http://localhost:8081  — live, filterable table of coordination events
-#   Prometheus: http://localhost:9090
-#   concord:    RPC :8080, /metrics :9464
-make obs-down            # tear it down (removes volumes)
+```sh
+make setup    # once: install the code generators
+make gate     # generate, format check, vet, build and test; run before every commit
 ```
 
-Two complementary views. The **Grafana dashboard** shows aggregate trends: the
-block rate (allowed vs blocked edits), overlaps and divergences per minute, RPC
-latency p50/p99 per method, and a live-intents gauge. The **event feed**
-(`event-web`) is the play-by-play — every coordination decision as it happens,
-streamed over Server-Sent Events into a color-coded table you can filter by
-actor, event type, or path. Domain events flow from the daemon to NATS JetStream
-(durable, so the feed survives an `event-web` restart) and out to the browser,
-which resumes after the last event it saw when it reconnects;
-emission is best-effort and never slows or blocks a coordination decision.
+| Folder | Contents |
+|---|---|
+| `cmd/` | The programs: `concord`, `concord-hook`, `event-web`, `concord-operator` |
+| `internal/` | The logic: `coordination` (both layers), `store` (Dragonfly), `hook` (Claude Code input) and others |
+| `proto/`, `gen/` | The API definition, and the Go code generated from it |
+| `api/`, `deploy/` | The Kubernetes resource type, Docker files, Helm charts and the dashboard stack |
+| `test/` | End-to-end tests against the real service |
 
-`make obs-smoke` is the infra verification gate: it boots the stack, drives
-traffic, asserts metrics flow end-to-end (daemon → Prometheus → Grafana), and
-tears everything down. It needs the Docker daemon and is intentionally **not**
-on the CI matrix (compose is too heavy for per-push).
+Slower checks that are not part of CI: `make obs-smoke` (dashboard stack),
+`make chart-test` and `make operator-test` (both on a temporary Kubernetes cluster).
 
-## Kubernetes (Helm chart)
+**Dependencies.** Dependabot opens update pull requests every week, and CI fails when the
+code can reach a known vulnerability. The Go version is set in both `go.mod` and
+`deploy/docker/Dockerfile`; change them together.
 
-concord also ships as a container image and a Helm chart, so one coordination
-unit (a stateless concord Deployment + its own Dragonfly data store) runs on any
-Kubernetes cluster. This is the building block the hosted/team-mode operator
-templates per team; solo/local mode is unchanged (ADR-0010).
-
-```bash
-# Prereqs: helm + kubeconform for chart-lint; docker + kind + kubectl + go for
-# chart-test (go is used only to locate the kind binary on PATH).
-
-make image         # build the canonical image (ghcr.io/kminhas21/concord:dev)
-make chart-lint    # fast, no cluster: helm lint + kubeconform (schema) + helm unittest
-make chart-test    # end-to-end on a real kind cluster (see below)
-```
-
-`make chart-lint` validates the chart without a cluster: `helm lint`,
-`kubeconform` (every rendered manifest against the real Kubernetes API schema),
-and `helm-unittest` (template-logic tests). It runs in CI. The one-time
-helm-unittest plugin install:
-
-```bash
-helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.0 --verify=false
-```
-(`--verify=false` is only needed on Helm 4.)
-
-`make chart-test` is the end-to-end acceptance gate (the kind analog of
-`obs-smoke`): it boots a `kind` cluster, `kind load`s the locally-built concord
-image (no concord registry needed; the cluster pulls the upstream Dragonfly
-image), `helm install`s the chart, waits for the concord + Dragonfly rollout, and
-asserts a missing/wrong team token is **rejected** (`unauthenticated`), drives a
-real stale `CheckEdit` that **blocks** (and a matching one that **allows**)
-through the RPC seam against the in-cluster unit with the right token, checks
-the concord pod goes NotReady when Dragonfly is scaled to 0 and Ready again at
-1 — then tears the cluster down. Local/opt-in, not on the CI matrix.
-
-### Team mode: auth, probes, NetworkPolicy
-
-- **Auth** — set `concord.auth.existingSecret` to a Secret holding the team
-  token (key `concord.auth.secretKey`, default `token`); it is injected as
-  `CONCORD_TOKEN` and the RPC then requires `Authorization: Bearer <token>`.
-  Empty (the default) leaves the RPC unauthenticated and `helm install` prints a
-  warning. Clients (`concord-hook`) send the same token from their own
-  `CONCORD_TOKEN` env, and `CONCORD_ADDR` may be a full URL; a rejected token
-  fails open with a loud `UNPROTECTED` warning (ADR-0011).
-  ```bash
-  kubectl create secret generic team-token --from-literal=token="$(openssl rand -hex 16)"
-  helm install team deploy/helm/concord --set concord.auth.existingSecret=team-token
-  ```
-- **Probes** — concord uses HTTP probes on the `rpc` port: `/healthz`
-  (liveness, process up) and `/readyz` (readiness, Dragonfly reachable).
-- **NetworkPolicy** — `networkPolicy.enabled` (default `true`) admits Dragonfly
-  ingress only from this release's concord pods. It needs a CNI that enforces
-  NetworkPolicy; where unenforced it is harmless.
-- **Persistence** — Dragonfly is ephemeral by default. With
-  `dragonfly.persistence.enabled`, Kubernetes keeps the PersistentVolumeClaim
-  after `helm uninstall`; delete it yourself.
-
-## Kubernetes (operator)
-
-Instead of `helm install` per team, apply a `TeamCoordinator` and the operator
-builds that team's coordination unit, keeps it as declared, and reports its status.
-
-The operator installs from its own chart, `deploy/helm/concord-operator` (CRD, ClusterRole + binding, ServiceAccount, leader-election Role, Deployment). The image `ghcr.io/kminhas21/concord-operator` is the `operator` target of the same Dockerfile. v0.2.0 is the first release that publishes images; until it is tagged, or to try local changes, build and load both images and point the chart at the concord one:
-
-```bash
-docker build -f deploy/docker/Dockerfile -t ghcr.io/kminhas21/concord:dev .
-docker build -f deploy/docker/Dockerfile --target operator -t ghcr.io/kminhas21/concord-operator:dev .
-kind load docker-image ghcr.io/kminhas21/concord:dev ghcr.io/kminhas21/concord-operator:dev
-helm install concord-operator deploy/helm/concord-operator -n concord-system --create-namespace \
-  --set image.tag=dev --set concordImage=ghcr.io/kminhas21/concord:dev
-```
-
-`make operator-test` runs exactly this on a throwaway kind cluster and asserts the CR becomes `Ready`, auth and the version check work, and deleting the CR removes the unit. The manager metrics endpoint (`metricsPort`, default 8082) is plain HTTP with no authn; keep it cluster-internal. Helm installs `crds/` on first install but never upgrades them; to upgrade the CRD run `kubectl apply --server-side -f deploy/helm/concord-operator/crds/`. Without a cluster-side install you can still `go run ./cmd/concord-operator --concord-image <image>` against a cluster that has the CRD.
-
-```bash
-kubectl apply -f - <<'EOF'
-apiVersion: concord.kminhas21.github.io/v1alpha1
-kind: TeamCoordinator
-metadata: {name: acme}
-spec: {repo: github.com/acme/monorepo, replicas: 2}
-EOF
-kubectl get tc                                   # Ready, endpoint (Progressing is in .status.conditions)
-kubectl get tc acme -o jsonpath='{.status.endpoint}'   # -> CONCORD_ADDR (http://<endpoint>)
-kubectl get secret acme-token -o jsonpath='{.data.token}' | base64 -d   # -> CONCORD_TOKEN
-```
-
-The token Secret `<cr>-token` is generated once; set `spec.auth.secretRef` to
-use your own. The operator rechecks a `secretRef` Secret every minute, so rotating it, or creating a missing one, takes effect within about a minute. A `TeamCoordinator` name must start with a letter, contain only lowercase letters, digits and `-`, and be at most 42 characters. Deleting `<cr>-token` regenerates it and rolls the pods automatically. Deleting the CR removes the unit's objects through owner-reference
-garbage collection, but not two things:
-
-- **The PersistentVolumeClaim**, if `spec.dataStore.persistence` is on. Kubernetes keeps `data-<cr>-dragonfly-0` by default. Delete it yourself; a new `TeamCoordinator` with the same name would reuse it, at its old size.
-- **A Secret you supplied** through `spec.auth.secretRef`.
-
-## Scope
-
-concord owns only in-flight coordination state. Out of scope by design: leases,
-TTL-based locking, fencing, deadlock detection; durable memory and cross-session
-retrieval (Hindsight's job); multi-node or cross-machine coordination in solo/local mode (one
-daemon per machine; hosted mode is one networked coordination unit per team,
-ADR-0010, and coordination *across* units stays out of scope); and blocking on intent overlap in any form.
+**Releases.** `git tag v0.2.0 && git push origin v0.2.0` publishes binaries for Linux, macOS
+and Windows, and the container images. Nothing is published unless CI passes on that commit
+and the tag matches the `appVersion` of both charts.
 
 ## Project docs
 
-- [SPEC.md](SPEC.md) — the full specification.
-- [CONTEXT.md](CONTEXT.md) — the domain glossary.
-- [docs/adr/](docs/adr/) — architecture decision records.
-- [DECISIONS.md](DECISIONS.md) — the running implementation-decision log.
-- [docs/budgets.md](docs/budgets.md) — measured performance budgets.
-- [TICKETS.md](TICKETS.md) — the implementation tickets.
+| Read | For |
+|---|---|
+| [CONTEXT.md](CONTEXT.md) | What the terms mean (*actor*, *holder*, *footprint*...) |
+| [SPEC.md](SPEC.md) | The full specification |
+| [docs/adr/](docs/adr/) | The main design decisions and their reasons |
+| [DECISIONS.md](DECISIONS.md) | The running log of smaller decisions |
+| [docs/testing/manual-live-tests.md](docs/testing/manual-live-tests.md) | Tests against real Claude Code sessions, with results |
+| [docs/budgets.md](docs/budgets.md) | Measured performance budgets |
+| [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md) | What was built for Kubernetes, and what is not planned |
+
+**Why Dragonfly?** It is chosen for **access shape, not scale**. The state is short-lived,
+written often, and needs atomic set appends and fast expiry. It is also tiny: about 12KB
+with six agents at once.
+
+## License
+
+[MIT](LICENSE)
