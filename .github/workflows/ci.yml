@@ -265,7 +265,12 @@ jobs:
         run: helm lint deploy/helm/concord
 
       - name: kubeconform (render + schema-validate)
-        run: helm template deploy/helm/concord | kubeconform -strict -summary
+        # kubeconform downloads schemas from GitHub, which sometimes fails. The
+        # cache keeps the ones a failed attempt did fetch.
+        run: |
+          mkdir -p /tmp/schemas
+          helm template deploy/helm/concord > /tmp/concord.yaml
+          bash scripts/retry.sh kubeconform -strict -summary -cache /tmp/schemas /tmp/concord.yaml
 
       - name: helm unittest
         run: helm unittest deploy/helm/concord
@@ -273,7 +278,7 @@ jobs:
       # The operator install chart (CRD + generated ClusterRole + Deployment).
       - name: operator chart (lint, kubeconform, unittest)
         run: |
-          set -o pipefail
           helm lint deploy/helm/concord-operator
-          helm template deploy/helm/concord-operator | kubeconform -strict -summary
+          helm template deploy/helm/concord-operator > /tmp/operator.yaml
+          bash scripts/retry.sh kubeconform -strict -summary -cache /tmp/schemas /tmp/operator.yaml
           helm unittest deploy/helm/concord-operator
