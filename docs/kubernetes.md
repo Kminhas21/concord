@@ -8,9 +8,8 @@ developer, the [quickstart](../README.md#quickstart) is all you need.
 - **[Operator](#operator-many-teams):** creates and looks after one unit per team from a
   short `TeamCoordinator` resource.
 
-Run all commands from the repository root. The images are first published with v0.2.0; until
-that release exists, build and load them as shown under
-[Operator](#operator-many-teams).
+Run all commands from the repository root. The images are published with
+each release, starting with v0.2.0.
 
 ## Connecting developers
 
@@ -95,7 +94,13 @@ the concord pod goes NotReady when Dragonfly is scaled to 0 and Ready again at
 Instead of `helm install` per team, apply a `TeamCoordinator` and the operator
 builds that team's coordination unit, keeps it as declared, and reports its status.
 
-The operator installs from its own chart, `deploy/helm/concord-operator` (CRD, ClusterRole + binding, ServiceAccount, leader-election Role, Deployment). The image `ghcr.io/kminhas21/concord-operator` is the `operator` target of the same Dockerfile. v0.2.0 is the first release that publishes images; until it is tagged, or to try local changes, build and load both images and point the chart at the concord one:
+The operator installs from its own chart, `deploy/helm/concord-operator` (CRD, ClusterRole + binding, ServiceAccount, leader-election Role, Deployment). The image `ghcr.io/kminhas21/concord-operator` is the `operator` target of the same Dockerfile.
+
+```bash
+helm install concord-operator deploy/helm/concord-operator -n concord-system --create-namespace
+```
+
+To try local changes, build and load both images instead, and point the chart at the concord one:
 
 ```bash
 docker build -f deploy/docker/Dockerfile -t ghcr.io/kminhas21/concord:dev .
@@ -105,7 +110,7 @@ helm install concord-operator deploy/helm/concord-operator -n concord-system --c
   --set image.tag=dev --set concordImage=ghcr.io/kminhas21/concord:dev
 ```
 
-`make operator-test` runs exactly this on a throwaway kind cluster and asserts the CR becomes `Ready`, auth and the version check work, and deleting the CR removes the unit. The manager metrics endpoint (`metricsPort`, default 8082) is plain HTTP with no authn; keep it cluster-internal. Helm installs `crds/` on first install but never upgrades them; to upgrade the CRD run `kubectl apply --server-side -f deploy/helm/concord-operator/crds/`. Without a cluster-side install you can still `go run ./cmd/concord-operator --concord-image <image>` against a cluster that has the CRD.
+`make operator-test` runs exactly this local-image install on a throwaway kind cluster and asserts the CR becomes `Ready`, auth and the version check work, and deleting the CR removes the unit. The manager metrics endpoint (`metricsPort`, default 8082) is plain HTTP with no authn; keep it cluster-internal. Helm installs `crds/` on first install but never upgrades them; to upgrade the CRD run `kubectl apply --server-side -f deploy/helm/concord-operator/crds/`. Without a cluster-side install you can still `go run ./cmd/concord-operator --concord-image <image>` against a cluster that has the CRD.
 
 ```bash
 kubectl apply -f - <<'EOF'
