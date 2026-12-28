@@ -59,7 +59,7 @@ jobs:
       # go.mod declares the Go version; the Dockerfile cannot read it, so check it.
       - name: Dockerfile Go version matches go.mod
         if: runner.os == 'Linux'
-        run: grep -q "golang:$(go list -m -f '{{.GoVersion}}') " deploy/docker/Dockerfile
+        run: grep -q "^FROM .*golang:$(go list -m -f '{{.GoVersion}}') " deploy/docker/Dockerfile
 
       - name: CI script self-checks
         if: runner.os == 'Linux'
