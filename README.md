@@ -19,7 +19,8 @@ has changed since that agent last read it.
 [Dashboard](#dashboard-and-event-feed) ·
 [Kubernetes](#kubernetes) ·
 [Development](#development) ·
-[Project docs](#project-docs)
+[Project docs](#project-docs) ·
+[License](#license)
 
 ## Should you use it?
 
@@ -353,3 +354,7 @@ and the tag matches the `appVersion` of both charts.
 **Why Dragonfly?** It is chosen for **access shape, not scale**. The state is short-lived,
 written often, and needs atomic set appends and fast expiry. It is also tiny: about 12KB
 with six agents at once.
+
+## License
+
+[MIT](LICENSE)
