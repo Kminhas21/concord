@@ -307,8 +307,7 @@ Optional, for giving a team a shared concord. There is a Helm chart for one team
 operator that creates a separate unit for each team. See
 **[docs/kubernetes.md](docs/kubernetes.md)**.
 
-The container images are first published with v0.2.0. Until that release exists, build
-them yourself as that page shows.
+The container images are published with each release, starting with v0.2.0.
 
 ## Development
 
@@ -335,7 +334,7 @@ Slower checks that are not part of CI: `make obs-smoke` (dashboard stack),
 code can reach a known vulnerability. The Go version is set in both `go.mod` and
 `deploy/docker/Dockerfile`; change them together.
 
-**Releases.** `git tag v0.2.0 && git push origin v0.2.0` publishes binaries for Linux, macOS
+**Releases.** Pushing a version tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) publishes binaries for Linux, macOS
 and Windows, and the container images. Nothing is published unless CI passes on that commit
 and the tag matches the `appVersion` of both charts.
 
