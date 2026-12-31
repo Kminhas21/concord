@@ -15,7 +15,7 @@
 # `docker build` builds for the host arch (native), and a buildx
 # `--platform linux/amd64,linux/arm64` build cross-compiles both fast — the final
 # distroless stage only COPYs the binary, so no emulation is needed anywhere.
-FROM --platform=$BUILDPLATFORM golang:1.26.12 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # Second try: the module proxy sometimes drops a stream mid-download.
@@ -29,13 +29,13 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/concord-operator ./cmd/concord-operator
 
 # distroless static-debian12:nonroot, pinned by digest for reproducibility.
-FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS operator
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2 AS operator
 # ghcr.io/kminhas21/concord-operator: `docker build --target operator`.
 COPY --from=build /out/concord-operator /concord-operator
 ENTRYPOINT ["/concord-operator"]
 
 # The concord image is the LAST stage, so a plain `docker build` still produces it.
-FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 COPY --from=build /out/concord /concord
 COPY --from=build /out/event-web /event-web
 # concord: coordination RPC + Prometheus /metrics; event-web: the live SSE feed.
